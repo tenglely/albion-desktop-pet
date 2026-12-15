@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>阿尔比恩桌宠</title>
+<style>
+  html, body { margin:0; padding:0; width:100%; height:100%; background:transparent; overflow:hidden; }
+  body { -webkit-user-select:none; user-select:none; }
+  #stage { position:absolute; inset:0; display:grid; place-items:center; }
+  canvas { display:block; }
+  #hint {
+    position:absolute; left:50%; bottom:14px; transform:translateX(-50%);
+    color:#fff; background:rgba(0,0,0,.45); border-radius:12px; padding:4px 12px;
+    font:12px/1.4 system-ui,"Microsoft YaHei",sans-serif; white-space:nowrap;
+    opacity:0; transition:opacity .4s; pointer-events:none; text-shadow:0 1px 2px #000;
+    z-index:20;
+  }
+  #hint.show { opacity:.85; }
+  #loading {
+    position:absolute; left:50%; top:50%; transform:translate(-50%,-50%);
+    color:#ffe9b0; font:13px system-ui,"Microsoft YaHei",sans-serif;
+    text-shadow:0 1px 3px #000; pointer-events:none; z-index:50;
+  }
+  /* 顶部拖拽条：按住拖动窗口（Alt/右键/中键在任意位置拖动也可） */
+  #dragbar { position:absolute; left:0; right:0; top:0; height:34px; cursor:move; z-index:10; }
+
+  /* 右上角工具条：互动提示开关 */
+  #toolbar { position:absolute; top:5px; right:8px; z-index:60; display:flex; gap:6px; }
+  #toolbar button {
+    background:rgba(0,0,0,.5); color:#ffe9b0; border:1px solid rgba(255,233,176,.35);
+    border-radius:10px; padding:2px 10px; font:12px system-ui,"Microsoft YaHei",sans-serif;
+    cursor:pointer; transition:opacity .2s;
+  }
+  #toolbar button[aria-pressed="false"] { opacity:.5; }
+
+  /* 互动提示标记：圆形脉冲点 + 手势标签（不拦截鼠标） */
+  #hint-marker { position:absolute; z-index:30; pointer-events:none; display:flex; align-items:center; gap:6px; }
+  #hint-marker .dot {
+    width:14px; height:14px; border-radius:50%; flex:none;
+    background:rgba(255,220,120,.95); box-shadow:0 0 0 3px rgba(255,220,120,.3);
+    animation:hint-pulse 1.6s ease-in-out infinite;
+  }
+  @keyframes hint-pulse { 0%,100% { transform:scale(1); } 50% { transform:scale(1.4); } }
+  #hint-marker .label {
+    background:rgba(0,0,0,.55); color:#ffe9b0; padding:2px 8px; border-radius:10px;
+    font:12px/1.5 system-ui,"Microsoft YaHei",sans-serif; white-space:nowrap;
+  }
+
+  /* 左下角提示导航：进度 + 下一处 */
+  #hint-nav {
+    position:absolute; left:10px; bottom:10px; z-index:60;
+    display:flex; gap:8px; align-items:center;
+    background:rgba(0,0,0,.5); border-radius:12px; padding:4px 10px;
+    font:12px system-ui,"Microsoft YaHei",sans-serif; color:#eee;
+  }
+  #hint-nav button {
+    background:rgba(255,220,120,.9); color:#333; border:none; border-radius:9px;
+    padding:2px 10px; font:12px system-ui,"Microsoft YaHei",sans-serif; cursor:pointer;
+  }
+  #hint-nav button:disabled { opacity:.45; cursor:default; }
+  #hint-nav select {
+    background:rgba(255,255,255,.14); color:#eee; border:1px solid rgba(255,255,255,.25);
+    border-radius:9px; padding:2px 4px; font:12px system-ui,"Microsoft YaHei",sans-serif; cursor:pointer;
+  }
+  #hint-nav select option { color:#222; background:#fff; }
+  #hint-nav[hidden] { display:none; }
+  #hint-marker[hidden] { display:none; }
+</style>
+</head>
+<body>
+<div id="dragbar" title="按住拖动 · 也可 Alt+左键 / 右键 / 中键拖动任意位置"></div>
+<div id="toolbar" hidden></div>
+<div id="stage"></div>
+<div id="loading">正在准备阿尔比恩…</div>
+<div id="hint-marker" hidden><span class="dot"></span><span class="label" id="hint-marker-text">点这里</span></div>
+<div id="hint-nav" hidden><span id="hint-count"></span><button id="next-hint" type="button">下一处</button><select id="exec-mode" title="选择执行方式"><option value="auto">按提示执行</option><option value="tap">点一下</option><option value="hold">长按</option><option value="drag">拖动</option></select><button id="exec-hint" type="button">执行</button></div>
+<div id="hint">点我互动 · Alt/右键拖动移动 · Ctrl+滚轮缩放 · 右下角托盘菜单</div>
+
+<script src="vendor/live2dengine/live2dcubismcore.min.js"></script>
+<script src="vendor/live2dengine/pixi-6.5.10.min.js"></script>
+<script src="vendor/live2dengine/cubism4-0.4.0.min.js"></script>
+<script type="module" src="pet.mjs"></script>
+</body>
+</html>

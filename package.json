@@ -1,0 +1,38 @@
+{
+  "name": "albion-desktop-pet",
+  "version": "1.0.0",
+  "description": "阿尔比恩·香气来朱阁 Windows 桌面 Live2D 宠物（点击互动）",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "node start.cjs",
+    "dist": "electron-builder --win --x64"
+  },
+  "devDependencies": {
+    "electron": "^30.5.1",
+    "electron-builder": "^24.13.3"
+  },
+  "build": {
+    "appId": "com.arthub.albion.pet",
+    "productName": "阿尔比恩桌宠",
+    "electronDist": "node_modules/electron/dist",
+    "compression": "normal",
+    "files": [
+      "main.cjs",
+      "index.html",
+      "pet.mjs",
+      "preload.cjs",
+      "vendor/**/*",
+      "assets/**/*",
+      "icon.png"
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true
+    }
+  }
+}
