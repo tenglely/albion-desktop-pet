@@ -402,7 +402,7 @@ function bindHintUI() {
   setInterval(updateHint, 1200);
 }
 
-// ---- 窗口移动（Alt/右键/中键拖动，不影响互动）----
+// ---- 窗口移动（Ctrl+左键 / 右键拖动，不影响互动）----
 // 注意：必须用 screenX/screenY（屏幕全局坐标）。若用 clientX（窗口内坐标），
 // 窗口移动会改变相对坐标，形成反馈回路导致抖动。
 function startWindowMove(view, e) {
@@ -426,8 +426,8 @@ function bindInteraction() {
   const view = app.view;
   let pointer = null;
   view.addEventListener('pointerdown', e => {
-    // Alt+左键 / 中键 / 右键：移动窗口，不触发互动
-    if (e.altKey || e.button === 1 || e.button === 2) {
+    // Ctrl+左键 / 右键：移动窗口，不触发互动
+    if ((e.ctrlKey && e.button === 0) || e.button === 2) {
       e.preventDefault();
       startWindowMove(view, e);
       return;
@@ -499,11 +499,22 @@ function fit() {
 }
 window.addEventListener('resize', fit);
 
-function tick() {
-  if (destroyed) return;
-  const dt = 1 / 60;
-  controller?.tick(dt);
-  requestAnimationFrame(tick);
+// controller 的计时挂到 Pixi ticker 上（不再单独开 60fps rAF 循环）。
+// 自适应帧率：有互动/刚操作过 30fps；纯待机降到 20fps（呼吸/摇摆依然顺滑，开销再降三分之一）。
+const FPS_ACTIVE = 30, FPS_IDLE = 20, ACTIVE_WINDOW = 3500;
+let lastActive = 0;
+function bumpActive() { lastActive = performance.now(); }
+function startControllerTick() {
+  app.ticker.add(() => {
+    if (destroyed || !controller) return;
+    const active = performance.now() - lastActive < ACTIVE_WINDOW || controller.state?.busy || controller.state?.motionPending;
+    const target = active ? FPS_ACTIVE : FPS_IDLE;
+    if (app.ticker.maxFPS !== target) app.ticker.maxFPS = target;
+    controller.tick(Math.min(0.1, (app.ticker.deltaMS || 33) / 1000));
+  });
+  for (const t of ['pointerdown', 'pointermove', 'pointerup', 'wheel', 'keydown']) {
+    window.addEventListener(t, bumpActive, { passive: true });
+  }
 }
 
 async function main() {
@@ -516,12 +527,18 @@ async function main() {
     report({ level: 'step', msg: 'config loaded' });
     rewriteModelPaths(model3);
 
+    // 性能：30 帧足够 Live2D 待机丝滑，渲染/GPU/CPU 开销减半；low-power 优先集显省电；
+    // 关抗锯齿（透明桌宠以轮廓边缘为主，收益小、开销大）。
     app = new PIXI.Application({
       width: 520, height: 520,
       backgroundAlpha: 0,
       transparent: true,
       autoStart: true,
+      antialias: false,
+      powerPreference: 'low-power',
+      resolution: 1,
     });
+    app.ticker.maxFPS = 30;
     stage.appendChild(app.view);
     app.ticker.start();
 
@@ -552,7 +569,7 @@ async function main() {
     bindInteraction();
     bindDragbar();
     bindHintUI();
-    tick();
+    startControllerTick();
 
     loading.style.display = 'none';
     showHint('阿尔比恩来朱阁 · 点击与我互动吧');

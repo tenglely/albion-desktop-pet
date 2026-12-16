@@ -5,3 +5,5 @@ dist/
 *.blockmap
 .DS_Store
 Thumbs.db
+
+_orig_textures/

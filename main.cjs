@@ -14,6 +14,8 @@ const PORT = 18761;
 const SIZE_LIMIT = { min: 200, max: 1100 };
 const state = { hints: true, onTop: true, size: 520 };
 let win = null, tray = null, server = null;
+// 窗口存活检查：销毁后的 BrowserWindow 引用非空但任何方法调用都会抛异常
+const winAlive = () => !!win && !win.isDestroyed();
 
 // ---- 本地静态服务器（提供 assets / vendor / html），避免 file:// 下 fetch/音频问题 ----
 // 端口被占用时自动向后回退，避免重复启动导致崩溃。
@@ -66,17 +68,17 @@ function startServer(cb) {
 }
 
 function sendCmd(cmd) {
-  try { win?.webContents.send('pet-cmd', cmd); } catch {}
+  try { if (winAlive()) win.webContents.send('pet-cmd', cmd); } catch {}
 }
 
 function placeDefault() {
-  if (!win) return;
+  if (!winAlive()) return;
   const d = screen.getPrimaryDisplay().workAreaSize;
   win.setBounds({ x: d.width - state.size - 40, y: d.height - state.size - 40, width: state.size, height: state.size });
 }
 
 function setSize(size) {
-  if (!win) return;
+  if (!winAlive()) return;
   size = Math.max(SIZE_LIMIT.min, Math.min(SIZE_LIMIT.max, Math.round(size)));
   // 以窗口中心为锚点缩放，位置不漂移
   const [w, h] = win.getContentSize();
@@ -108,6 +110,7 @@ function createWindow() {
     },
   });
   win.setAlwaysOnTop(true, 'screen-saver');
+  win.on('closed', () => { win = null; });
   win.webContents.on('render-process-gone', (event, details) => {
     console.log('[render-gone]', JSON.stringify(details));
   });
@@ -117,18 +120,18 @@ function createWindow() {
 function buildTray() {
   if (!tray) return;
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: '显示 / 隐藏', click: () => win && (win.isVisible() ? win.hide() : win.show()) },
+    { label: '显示 / 隐藏', click: () => winAlive() && (win.isVisible() ? win.hide() : win.show()) },
     { type: 'separator' },
     { label: '互动提示', type: 'checkbox', checked: state.hints,
       click: item => { state.hints = item.checked; sendCmd({ type: 'hints', on: item.checked }); buildTray(); } },
     { label: '窗口置顶', type: 'checkbox', checked: state.onTop,
-      click: item => { state.onTop = item.checked; win?.setAlwaysOnTop(item.checked, 'screen-saver'); buildTray(); } },
+      click: item => { state.onTop = item.checked; if (winAlive()) win.setAlwaysOnTop(item.checked, 'screen-saver'); buildTray(); } },
     { type: 'separator' },
     { label: '缩放：Ctrl + 滚轮（200 ~ 1000 任意大小）', enabled: false },
-    { label: '拖动：Alt+左键 / 右键 / 中键拖动，或拖顶部横条', enabled: false },
+    { label: '拖动：Ctrl+左键 / 右键拖动，或拖顶部横条', enabled: false },
     { label: '回到右下角', click: () => placeDefault() },
     { type: 'separator' },
-    { label: '重新加载', click: () => win && win.reload() },
+    { label: '重新加载', click: () => { if (winAlive()) win.reload(); } },
     { label: '退出', click: () => app.quit() },
   ]));
 }
@@ -162,7 +165,7 @@ ipcMain.on('pet-hints', (event, on) => {
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) app.quit();
 app.on('second-instance', () => {
-  if (win) { win.show(); win.focus(); }
+  if (winAlive()) { win.show(); win.focus(); }
 });
 
 app.whenReady().then(() => {

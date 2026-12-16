@@ -21,7 +21,7 @@
     color:#ffe9b0; font:13px system-ui,"Microsoft YaHei",sans-serif;
     text-shadow:0 1px 3px #000; pointer-events:none; z-index:50;
   }
-  /* 顶部拖拽条：按住拖动窗口（Alt/右键/中键在任意位置拖动也可） */
+  /* 顶部拖拽条：按住拖动窗口（Ctrl+左键 / 右键在任意位置拖动也可） */
   #dragbar { position:absolute; left:0; right:0; top:0; height:34px; cursor:move; z-index:10; }
 
   /* 右上角工具条：互动提示开关 */
@@ -68,13 +68,13 @@
 </style>
 </head>
 <body>
-<div id="dragbar" title="按住拖动 · 也可 Alt+左键 / 右键 / 中键拖动任意位置"></div>
+<div id="dragbar" title="按住拖动 · 也可 Ctrl+左键 / 右键拖动任意位置"></div>
 <div id="toolbar" hidden></div>
 <div id="stage"></div>
 <div id="loading">正在准备阿尔比恩…</div>
 <div id="hint-marker" hidden><span class="dot"></span><span class="label" id="hint-marker-text">点这里</span></div>
 <div id="hint-nav" hidden><span id="hint-count"></span><button id="next-hint" type="button">下一处</button><select id="exec-mode" title="选择执行方式"><option value="auto">按提示执行</option><option value="tap">点一下</option><option value="hold">长按</option><option value="drag">拖动</option></select><button id="exec-hint" type="button">执行</button></div>
-<div id="hint">点我互动 · Alt/右键拖动移动 · Ctrl+滚轮缩放 · 右下角托盘菜单</div>
+<div id="hint">点我互动 · Ctrl+左键/右键拖动移动 · Ctrl+滚轮缩放 · 右下角托盘菜单</div>
 
 <script src="vendor/live2dengine/live2dcubismcore.min.js"></script>
 <script src="vendor/live2dengine/pixi-6.5.10.min.js"></script>
