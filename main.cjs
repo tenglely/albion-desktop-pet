@@ -25,6 +25,7 @@ app.commandLine.appendSwitch('remote-debugging-port', '18762');
 
 const PORT = 18761;
 const SIZE_LIMIT = { min: 200, max: 1100 };
+const DOCK_H = 92; // 底部独立控制区高度（台词/互动提示栏），窗口总高 = 模型尺寸 + DOCK_H
 const saved = loadSettings();
 const bootModels = installedModels(CATALOG_DIRS);
 const state = {
@@ -96,18 +97,19 @@ function sendCmd(cmd) {
 function placeDefault() {
   if (!winAlive()) return;
   const d = screen.getPrimaryDisplay().workAreaSize;
-  win.setBounds({ x: d.width - state.size - 40, y: d.height - state.size - 40, width: state.size, height: state.size });
+  const h = state.size + DOCK_H;
+  win.setBounds({ x: d.width - state.size - 40, y: d.height - h - 40, width: state.size, height: h });
 }
 
 function setSize(size) {
   if (!winAlive()) return;
   size = Math.max(SIZE_LIMIT.min, Math.min(SIZE_LIMIT.max, Math.round(size)));
-  // 以窗口中心为锚点缩放，位置不漂移
+  // 以模型区中心为锚点缩放，位置不漂移
   const [w, h] = win.getContentSize();
   const [x, y] = win.getPosition();
-  const cx = x + w / 2, cy = y + h / 2;
+  const cx = x + w / 2, cy = y + (h - DOCK_H) / 2;
   state.size = size;
-  win.setContentSize(size, size);
+  win.setContentSize(size, size + DOCK_H);
   win.setPosition(Math.round(cx - size / 2), Math.round(cy - size / 2));
   buildTray();
 }
@@ -115,10 +117,11 @@ function setSize(size) {
 function createWindow() {
   const display = screen.getPrimaryDisplay().workAreaSize;
   const SIZE = state.size;
+  const HEIGHT = SIZE + DOCK_H;
   win = new BrowserWindow({
-    width: SIZE, height: SIZE,
+    width: SIZE, height: HEIGHT,
     x: display.width - SIZE - 40,
-    y: display.height - SIZE - 40,
+    y: display.height - HEIGHT - 40,
     transparent: true,
     frame: false,
     resizable: true,

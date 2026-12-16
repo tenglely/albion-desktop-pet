@@ -21,6 +21,12 @@ const tipsBtn = null; // 提示开关已移至托盘菜单，不再显示屏幕�
 
 let app, live, internal, controller, catalog, indexes, look = { x: 0, y: 0 };
 let hotspots = [], audioCtx, buffers = new Map(), currentVoice = null;
+// ---- login 动画黑底过滤状态 ----
+let modelTextures = []; // 当前模型贴图 URL（model3.FileReferences.Textures 重写后的本地路径）
+let loginActive = false; // login 动画播放中：期间隐藏大面积纯黑底图
+let loginHideDrawables = new Set(); // 需要强制透明的 drawable 下标
+let loginBlackCache = null; // 检测结果缓存（换模型时清空）
+let loginClearTimer = 0;
 let destroyed = false;
 let naturalW = 0;
 
@@ -439,6 +445,143 @@ function executeHint() {
   [900, 1800, 3000].forEach(ms => setTimeout(() => { lastHintSig = ''; updateHint(); }, ms));
 }
 
+// ---- login 动画黑底过滤 ----
+// 部分角色（如阿尔萨斯）的 login 动作会拉出一块覆盖全屏的纯黑底图（贴图中一小块纯黑被拉伸铺满画面），
+// 播放时看起来像"好大的黑色框"。login 播放期间把满足「覆盖大半画布 + 贴图为纯黑」的图层强制透明，
+// 结束后恢复正常渲染。
+function installLoginOverlayHook() {
+  try {
+    const renderer = internal?.renderer;
+    if (!renderer || renderer.__petOverlayHooked) return;
+    const proto = Object.getPrototypeOf(renderer);
+    const orig = proto?.doDrawModel;
+    if (typeof orig !== 'function') return;
+    renderer.doDrawModel = function () {
+      if (!loginActive || !loginHideDrawables.size) return orig.call(this);
+      const d = internal.coreModel.getModel().drawables;
+      const saved = [];
+      for (const i of loginHideDrawables) {
+        if (i < d.count) { saved.push([i, d.opacities[i]]); d.opacities[i] = 0; }
+      }
+      try { return orig.call(this); } finally { for (const [i, v] of saved) d.opacities[i] = v; }
+    };
+    renderer.__petOverlayHooked = true;
+  } catch {}
+}
+
+async function detectBlackOverlayDrawables() {
+  const d = internal?.coreModel?.getModel?.()?.drawables;
+  if (!d || !app || !live) return [];
+  const W = app.screen.width, H = app.screen.height;
+  if (!W || !H) return [];
+  const canvases = new Map();
+  const getSampler = async texIdx => {
+    if (canvases.has(texIdx)) return canvases.get(texIdx);
+    const url = modelTextures[texIdx];
+    let ctx = null;
+    if (url) {
+      try {
+        const img = new Image();
+        img.src = url;
+        await img.decode().catch(() => {});
+        const iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height;
+        if (iw && ih) {
+          const cv = document.createElement('canvas');
+          cv.width = iw; cv.height = ih;
+          ctx = cv.getContext('2d', { willReadFrequently: true });
+          ctx.drawImage(img, 0, 0);
+        }
+      } catch {}
+    }
+    canvases.set(texIdx, ctx);
+    return ctx;
+  };
+  // 顶部区域采样点：login 开场时黑底框通常从画面上方拉出/铺开
+  const pts = [];
+  for (const fy of [0.03, 0.08, 0.15]) for (const fx of [0.15, 0.5, 0.85]) pts.push([W * fx, H * fy]);
+  const inPoly = (x, y, vs) => {
+    let inside = false;
+    for (let a = 0, b = vs.length - 2; a < vs.length; b = a, a += 2) {
+      const xi = vs[a], yi = vs[a + 1], xj = vs[b], yj = vs[b + 1];
+      if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+    }
+    return inside;
+  };
+  // 每个 drawable 的屏幕坐标顶点 & 包围盒（用于点命中判定和遮挡排序）
+  const polys = [];
+  for (let i = 0; i < d.count; i++) {
+    let vp; try { vp = internal.getDrawableVertices(i); } catch { continue; }
+    if (!vp || !vp.length) continue;
+    const sp = new Float64Array(vp.length);
+    let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+    for (let j = 0; j < vp.length; j += 2) {
+      const p = new PIXI.Point(vp[j], vp[j + 1]);
+      internal.localTransform.apply(p, p);
+      live.worldTransform.apply(p, p);
+      sp[j] = p.x; sp[j + 1] = p.y;
+      if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
+    }
+    polys.push({ i, sp, minX, maxX, minY, maxY, ro: d.renderOrders[i] });
+  }
+  // 统计顶部每个采样点上"最上层"（renderOrder 最大）的图层
+  const topHits = new Map();
+  for (const [x, y] of pts) {
+    let best = null;
+    for (const p of polys) {
+      if (x < p.minX || x > p.maxX || y < p.minY || y > p.maxY) continue;
+      if (!inPoly(x, y, p.sp)) continue;
+      if (!best || p.ro > best.ro) best = p;
+    }
+    if (best) topHits.set(best.i, (topHits.get(best.i) || 0) + 1);
+  }
+  const found = [];
+  for (const [i, hits] of topHits) {
+    if (hits < pts.length * 0.4) continue; // 必须在多数顶部采样点上都是最上层
+    const uv = d.vertexUvs[i];
+    if (!uv || !uv.length) continue;
+    let uMin = 1, uMax = 0, vMin = 1, vMax = 0;
+    for (let j = 0; j < uv.length; j += 2) {
+      uMin = Math.min(uMin, uv[j]); uMax = Math.max(uMax, uv[j]);
+      vMin = Math.min(vMin, uv[j + 1]); vMax = Math.max(vMax, uv[j + 1]);
+    }
+    const ctx = await getSampler(d.textureIndices[i]);
+    if (!ctx) continue;
+    const cw = ctx.canvas.width, ch = ctx.canvas.height;
+    let sr = 0, sg = 0, sb = 0, n = 0;
+    for (const su of [0.2, 0.5, 0.8]) for (const sv of [0.2, 0.5, 0.8]) {
+      const u = (uMin + (uMax - uMin) * su) * cw, v = (vMin + (vMax - vMin) * sv) * ch;
+      const x = Math.max(0, Math.min(cw - 1, Math.floor(u))), y = Math.max(0, Math.min(ch - 1, Math.floor(v)));
+      const px = ctx.getImageData(x, y, 1, 1).data;
+      sr += px[0]; sg += px[1]; sb += px[2]; n++;
+    }
+    const avgL = n ? (sr + sg + sb) / (3 * n) : 255;
+    // 贴图整体接近纯黑 → 判定为"黑色框"底图
+    if (avgL < 45) found.push(i);
+  }
+  return found;
+}
+
+async function ensureLoginOverlayFilter() {
+  installLoginOverlayHook();
+  if (loginBlackCache) {
+    if (loginActive) loginHideDrawables = new Set(loginBlackCache);
+    return;
+  }
+  // login 开场时黑底层可能还在画面外/尚未铺开，多次采样直到找到（或动画结束）
+  for (let attempt = 0; attempt < 7 && loginActive; attempt++) {
+    const idx = await detectBlackOverlayDrawables();
+    if (idx.length) {
+      loginBlackCache = idx;
+      const ids = internal?.coreModel?.getModel?.()?.drawables?.ids || [];
+      report({ level: 'login-overlay-detect', n: idx.length, ids: idx.map(i => ids[i]).join(',') });
+      if (loginActive) loginHideDrawables = new Set(idx);
+      return;
+    }
+    await new Promise(r => setTimeout(r, 450));
+  }
+}
+
 // 把模型参数恢复为默认值：login 等表演动作会改写大量参数（翅膀/特效层的位置、角度等），
 // 而 idle 动画不含这些参数曲线，播完后会残留，表现为新图层一直挡在角色前面。
 function resetModelParameters() {
@@ -477,13 +620,20 @@ function resetInteraction() {
   lastInteractAt = Date.now();
   controller.reset();
   hintInteractionCount = controller.state.interactions;
+  // login 播放期间过滤覆盖画布的纯黑底图（黑框）；延迟到动画展开后再检测，此时黑底层才铺满画面
+  loginActive = true;
+  loginHideDrawables = new Set();
+  clearTimeout(loginClearTimer);
+  loginClearTimer = setTimeout(() => { loginActive = false; loginHideDrawables = new Set(); }, 40000); // 兜底：被打断也要恢复
+  setTimeout(ensureLoginOverlayFilter, 600);
   const played = controller.action('login', {
     force: true, voice: false,
     onComplete: () => {
       controller.playIdle();
       // login 播完时翅膀/特效等参数会停在展开姿态，而 idle 不含这些参数曲线，画面会被残留图层挡住。
       // 淡出尾帧在结束后几百毫秒内仍会回写参数，即时重置会被覆盖，因此分批延迟恢复默认姿态。
-      [0, 350, 800, 1500].forEach(ms => setTimeout(() => {
+      [0, 350, 800, 1500].forEach((ms, idx, arr) => setTimeout(() => {
+        if (idx === arr.length - 1) { loginActive = false; loginHideDrawables = new Set(); clearTimeout(loginClearTimer); }
         if (!controller || controller.state.action !== 'idle' || controller.state.busy) return; // 已被新动作打断则跳过
         resetModelParameters();
       }, ms));
@@ -631,8 +781,10 @@ function bindDragbar() {
 // 窗口尺寸变化后：画布跟随窗口大小，模型按画布重新适配
 function fit() {
   if (!live || !app || !naturalW) return;
-  if (app.renderer.width !== window.innerWidth || app.renderer.height !== window.innerHeight) {
-    app.renderer.resize(window.innerWidth, window.innerHeight);
+  // 画布只占模型区（窗口顶部），底部 --dock-h 独立区域放台词与提示栏，避免遮挡模型
+  const cw = Math.max(1, stage.clientWidth), ch = Math.max(1, stage.clientHeight);
+  if (app.renderer.width !== cw || app.renderer.height !== ch) {
+    app.renderer.resize(cw, ch);
   }
   const scale = (app.screen.width / naturalW) * 1.02;
   live.scale.set(scale);
@@ -690,6 +842,11 @@ async function loadModel(id) {
     catalog = cat;
     report({ level: 'step', msg: 'config loaded', model: id });
     rewriteModelPaths(model3);
+    modelTextures = (model3.FileReferences?.Textures || []).slice();
+    loginBlackCache = null; // 换模型后重新检测黑底图层
+    loginActive = false;
+    loginHideDrawables = new Set();
+    clearTimeout(loginClearTimer);
 
     // 卸载旧模型（保留 Pixi 应用本体，避免重复绑定事件/渲染循环）
     stopVoice();
@@ -719,6 +876,7 @@ async function loadModel(id) {
     const core = internal.coreModel.getModel();
     indexes = new Map(core.parameters.ids.map((id, i) => [id, i]));
     configurePortraitMotions(internal.motionManager, cat, core.parameters);
+    installLoginOverlayHook();
 
     hotspots = (cat.interaction?.hitAreas || [])
       .map(area => ({ ...area, index: internal.getDrawableIndex(area.id) }))

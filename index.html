@@ -5,22 +5,28 @@
 <title>阿尔比恩桌宠</title>
 <style>
   html, body { margin:0; padding:0; width:100%; height:100%; background:transparent; overflow:hidden; }
+  :root { --dock-h: 92px; } /* 底部独立控制区高度：模型区与提示/台词区分离，互不遮挡 */
   body { -webkit-user-select:none; user-select:none; }
-  #stage { position:absolute; inset:0; display:grid; place-items:center; }
+  #stage { position:absolute; left:0; top:0; right:0; bottom:var(--dock-h); overflow:hidden; }
   canvas { display:block; }
+  /* 底部独立区域：台词 + 互动提示工具栏，位于模型画布下方，不遮挡角色 */
+  #dock {
+    position:absolute; left:0; right:0; bottom:0; height:var(--dock-h);
+    display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px;
+    padding:4px 8px 8px; box-sizing:border-box; z-index:60; pointer-events:none;
+  }
   #hint {
-    position:absolute; left:50%; bottom:14px; transform:translateX(-50%);
     color:#fff; background:rgba(0,0,0,.45); border-radius:12px; padding:4px 12px;
     font:12px/1.4 system-ui,"Microsoft YaHei",sans-serif;
     /* 适配小窗口：限制最大宽度并自动换行，避免长台词溢出背景框 */
     width:max-content; max-width:calc(100% - 16px); box-sizing:border-box;
     white-space:normal; text-align:center; word-break:break-word;
-    opacity:0; transition:opacity .4s; pointer-events:none; text-shadow:0 1px 2px #000;
-    z-index:20;
+    opacity:0; transition:opacity .4s; text-shadow:0 1px 2px #000;
+    min-height:1.4em;
   }
   #hint.show { opacity:.85; }
   #loading {
-    position:absolute; left:50%; top:50%; transform:translate(-50%,-50%);
+    position:absolute; left:50%; top:calc((100% - var(--dock-h)) / 2); transform:translate(-50%,-50%);
     color:#ffe9b0; font:13px system-ui,"Microsoft YaHei",sans-serif;
     text-shadow:0 1px 3px #000; pointer-events:none; z-index:50;
   }
@@ -49,10 +55,9 @@
     font:12px/1.5 system-ui,"Microsoft YaHei",sans-serif; white-space:nowrap;
   }
 
-  /* 左下角提示导航：进度 + 下一处 */
+  /* 底部提示导航：进度 + 下一处/执行/重置（位于独立底部区域，不遮挡模型） */
   #hint-nav {
-    position:absolute; left:10px; bottom:10px; z-index:60;
-    display:flex; gap:8px; align-items:center;
+    display:flex; gap:8px; align-items:center; pointer-events:auto;
     background:rgba(0,0,0,.5); border-radius:12px; padding:4px 10px;
     font:12px system-ui,"Microsoft YaHei",sans-serif; color:#eee;
   }
@@ -71,8 +76,10 @@
 <div id="stage"></div>
 <div id="loading">正在准备阿尔比恩…</div>
 <div id="hint-marker" hidden><span class="dot"></span><span class="label" id="hint-marker-text">点这里</span></div>
-<div id="hint-nav" hidden><span id="hint-count"></span><button id="next-hint" type="button">下一处</button><button id="exec-hint" type="button">执行</button><button id="reset-hint" type="button">重置</button></div>
-<div id="hint">点我互动 · Ctrl+左键/右键拖动移动 · Ctrl+滚轮缩放 · 右下角托盘菜单</div>
+<div id="dock">
+  <div id="hint">点我互动 · Ctrl+左键/右键拖动移动 · Ctrl+滚轮缩放 · 右下角托盘菜单</div>
+  <div id="hint-nav" hidden><span id="hint-count"></span><button id="next-hint" type="button">下一处</button><button id="exec-hint" type="button">执行</button><button id="reset-hint" type="button">重置</button></div>
+</div>
 
 <script src="vendor/live2dengine/live2dcubismcore.min.js"></script>
 <script src="vendor/live2dengine/pixi-6.5.10.min.js"></script>
