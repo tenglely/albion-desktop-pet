@@ -439,6 +439,30 @@ function executeHint() {
   [900, 1800, 3000].forEach(ms => setTimeout(() => { lastHintSig = ''; updateHint(); }, ms));
 }
 
+// 把模型参数恢复为默认值：login 等表演动作会改写大量参数（翅膀/特效层的位置、角度等），
+// 而 idle 动画不含这些参数曲线，播完后会残留，表现为新图层一直挡在角色前面。
+function resetModelParameters() {
+  try {
+    const core = internal?.coreModel;
+    const params = core?.getModel?.()?.parameters;
+    if (!core || !params?.ids?.length) return;
+    const defaults = params.defaultValues || [];
+    let reset = 0;
+    for (let i = 0; i < params.ids.length; i++) {
+      const v = defaults[i];
+      if (!Number.isFinite(v)) continue;
+      try {
+        if (typeof core.setParameterValueById === 'function') core.setParameterValueById(params.ids[i], v, 1);
+        else params.values[i] = v;
+        reset++;
+      } catch { params.values[i] = v; }
+    }
+    report({ level: 'params-reset', n: reset });
+  } catch (e) {
+    report({ level: 'params-reset-error', msg: String(e?.message || e) });
+  }
+}
+
 // 重置互动：清空全部区域状态/冷却/访问次数，回到最初可互动状态，并播放 login 动画
 function resetInteraction() {
   if (!controller || !live) return;
@@ -453,7 +477,20 @@ function resetInteraction() {
   lastInteractAt = Date.now();
   controller.reset();
   hintInteractionCount = controller.state.interactions;
-  const played = controller.action('login', { force: true, voice: false });
+  const played = controller.action('login', {
+    force: true, voice: false,
+    onComplete: () => {
+      controller.playIdle();
+      // login 播完时翅膀/特效等参数会停在展开姿态，而 idle 不含这些参数曲线，画面会被残留图层挡住。
+      // 淡出尾帧在结束后几百毫秒内仍会回写参数，即时重置会被覆盖，因此分批延迟恢复默认姿态。
+      [0, 350, 800, 1500].forEach(ms => setTimeout(() => {
+        if (!controller || controller.state.action !== 'idle' || controller.state.busy) return; // 已被新动作打断则跳过
+        resetModelParameters();
+      }, ms));
+      lastHintSig = '';
+      updateHint();
+    },
+  });
   report({ level: 'hint-reset', login: !!played });
   showHint(played ? '已重置 · 播放登录动画' : '已重置互动');
   [600, 1500, 3000].forEach(ms => setTimeout(() => { lastHintSig = ''; updateHint(); }, ms));
