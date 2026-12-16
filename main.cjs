@@ -3,17 +3,35 @@ const { app, BrowserWindow, Tray, Menu, ipcMain, screen } = require('electron');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const { downloadCharacter, installedModels } = require('./download-character.cjs');
+
+const ROOT = __dirname;
+// 可写数据目录（正式版 app.asar 只读，下载的角色与配置必须写到这里）
+const DATA = app.getPath('userData');
+const ASSETS_DIR = path.join(DATA, 'assets');
+const CATALOG_DIRS = [
+  path.join(ASSETS_DIR, 'azurlane-interaction', 'catalog'),
+  path.join(ROOT, 'assets', 'azurlane-interaction', 'catalog'),
+];
+// 当前使用的桌宠模型配置（持久化到 userData/settings.json）
+const SETTINGS = path.join(DATA, 'settings.json');
+function loadSettings() { try { return JSON.parse(fs.readFileSync(SETTINGS, 'utf8')); } catch { return {}; } }
+function saveSettings(obj) { try { fs.writeFileSync(SETTINGS, JSON.stringify(obj)); } catch (e) { console.error('[settings]', e.message); } }
 
 // 当前环境需禁用 Chromium sandbox，否则 GPU 进程无法启动（WebGL 崩溃）。
 app.commandLine.appendSwitch('no-sandbox');
 app.commandLine.appendSwitch('disable-gpu-sandbox');
 app.commandLine.appendSwitch('remote-debugging-port', '18762');
 
-const ROOT = __dirname;
 const PORT = 18761;
 const SIZE_LIMIT = { min: 200, max: 1100 };
-const state = { hints: false, onTop: true, size: 520, subtitle: true };
-let win = null, tray = null, server = null;
+const saved = loadSettings();
+const bootModels = installedModels(CATALOG_DIRS);
+const state = {
+  hints: false, onTop: true, size: 520, subtitle: true,
+  model: bootModels.includes(saved.model) ? saved.model : 'aerbien_3',
+};
+let win = null, tray = null, server = null, managerWin = null;
 // 窗口存活检查：销毁后的 BrowserWindow 引用非空但任何方法调用都会抛异常
 const winAlive = () => !!win && !win.isDestroyed();
 
@@ -46,12 +64,16 @@ function startServer(cb) {
     }
     let urlPath = decodeURIComponent(req.url.split('?')[0]);
     if (urlPath === '/') urlPath = '/index.html';
-    const filePath = path.join(ROOT, urlPath.replace(/^\/+/, ''));
-    if (!filePath.startsWith(ROOT)) { res.writeHead(403); return res.end(); }
-    fs.readFile(filePath, (err, data) => {
+    const rel = urlPath.replace(/^\/+/, '');
+    // 优先 userData（运行时下载的角色），回退内置 asar（初始角色）；拒绝越界路径
+    const safe = p => p === DATA || p === ROOT || p.startsWith(DATA + path.sep) || p.startsWith(ROOT + path.sep);
+    const candidates = [path.join(DATA, rel), path.join(ROOT, rel)].filter(safe);
+    const pick = candidates.find(p => fs.existsSync(p)) || candidates[0];
+    if (!pick) { res.writeHead(403); return res.end(); }
+    fs.readFile(pick, (err, data) => {
       if (err) { res.writeHead(404, { 'Content-Type': 'text/plain' }); return res.end('404 ' + urlPath); }
       res.writeHead(200, {
-        'Content-Type': MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream',
+        'Content-Type': MIME[path.extname(pick).toLowerCase()] || 'application/octet-stream',
         'Access-Control-Allow-Origin': '*',
         'Cache-Control': 'no-cache',
       });
@@ -114,13 +136,32 @@ function createWindow() {
   win.webContents.on('render-process-gone', (event, details) => {
     console.log('[render-gone]', JSON.stringify(details));
   });
-  win.loadURL(`http://127.0.0.1:${state.port || PORT}/index.html`);
+  win.loadURL(`http://127.0.0.1:${state.port || PORT}/index.html?model=${encodeURIComponent(state.model)}`);
+}
+
+// 角色管理窗口（线上角色下载 / 本地模型切换）
+function openManager(mode) {
+  if (managerWin && !managerWin.isDestroyed()) {
+    managerWin.show(); managerWin.focus();
+    try { managerWin.webContents.send('pet-manager-mode', mode); } catch {}
+    return;
+  }
+  managerWin = new BrowserWindow({
+    width: 980, height: 700, minWidth: 700, minHeight: 500,
+    title: '角色管理 · 阿尔比恩桌宠',
+    webPreferences: { nodeIntegration: false, contextIsolation: true, preload: path.join(ROOT, 'preload.cjs') },
+  });
+  managerWin.on('closed', () => { managerWin = null; });
+  managerWin.loadURL(`http://127.0.0.1:${state.port || PORT}/manager.html?mode=${encodeURIComponent(mode)}`);
 }
 
 function buildTray() {
   if (!tray) return;
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '显示 / 隐藏', click: () => winAlive() && (win.isVisible() ? win.hide() : win.show()) },
+    { type: 'separator' },
+    { label: '角色新增…', click: () => openManager('add') },
+    { label: '角色切换…', click: () => openManager('switch') },
     { type: 'separator' },
     { label: '互动提示', type: 'checkbox', checked: state.hints,
       click: item => { state.hints = item.checked; sendCmd({ type: 'hints', on: item.checked }); buildTray(); } },
@@ -160,8 +201,44 @@ ipcMain.on('pet-toggle-always-on-top', (event, on) => {
 });
 ipcMain.on('pet-hints', (event, on) => {
   state.hints = !!on;
+  sendCmd({ type: 'hints', on: state.hints });
   buildTray();
 });
+
+// ---- 角色管理 IPC ----
+const downloading = new Set();
+ipcMain.handle('pet-installed-models', () => installedModels(CATALOG_DIRS));
+ipcMain.handle('pet-current-model', () => state.model);
+ipcMain.handle('pet-download', async (event, id) => {
+  if (downloading.has(id)) return { ok: false, error: '该角色正在下载中' };
+  downloading.add(id);
+  try {
+    const r = await downloadCharacter(id, p => {
+      if (managerWin && !managerWin.isDestroyed()) {
+        try { managerWin.webContents.send('pet-download-progress', { ...p, id }); } catch {}
+      }
+    }, ASSETS_DIR);
+    return { ok: true, ...r };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  } finally {
+    downloading.delete(id);
+  }
+});
+ipcMain.handle('pet-switch-model', async (event, id) => {
+  if (!/^[a-z0-9_]+$/i.test(String(id || ''))) return { ok: false, error: '非法角色 id' };
+  if (!installedModels(CATALOG_DIRS).includes(id)) return { ok: false, error: '本地未下载该角色' };
+  state.model = id;
+  saveSettings({ model: id });
+  sendCmd({ type: 'switch-model', id });
+  try {
+    const chars = JSON.parse(fs.readFileSync(path.join(ROOT, 'characters.json'), 'utf8')).characters;
+    const c = chars.find(x => x.id === id);
+    if (tray && c) tray.setToolTip(`桌宠 · ${c.name}`);
+  } catch {}
+  return { ok: true };
+});
+ipcMain.on('pet-close-manager', () => { if (managerWin && !managerWin.isDestroyed()) managerWin.close(); });
 
 // ---- 单实例锁：重复启动时唤起已有窗口而不是崩溃 ----
 const gotLock = app.requestSingleInstanceLock();

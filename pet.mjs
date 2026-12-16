@@ -1,9 +1,10 @@
 // 阿尔比恩桌宠渲染层：加载本地 Live2D 模型，复用原查看器 controller 实现点击互动。
 // 互动提示（点这里/长按这里/从这里拖动 + 下一处导航）移植自 arthub-viewer-web 查看器。
-import { Live2DController, voiceClip, motionCue, basicActions } from './vendor/live2dengine/controller.mjs';
+import { Live2DController, voiceClip, motionCue, highestFavor } from './vendor/live2dengine/controller.mjs';
 import { configurePortraitMotions } from './vendor/live2dengine/portrait-motion.mjs';
 
-const MODEL_ID = 'aerbien_3';
+// 当前模型：由主进程通过 URL 参数下发，运行时可经托盘「角色切换」热切换
+let MODEL_ID = new URLSearchParams(location.search).get('model') || 'aerbien_3';
 const BASE = '/assets/azurlane-interaction';
 const PIXI = window.PIXI;
 const stage = document.getElementById('stage');
@@ -26,13 +27,19 @@ let naturalW = 0;
 // ---- 互动提示状态 ----
 const HINT_LABELS = { tap: '点这里', hold: '长按这里', drag: '从这里拖动' };
 const HINT_SAMPLES = [.5, .25, .75, .125, .875, .375, .625, .04, .96];
-let hintsEnabled = false; // 互动提示默认关闭（由托盘菜单开启）
+// 互动提示默认关闭（由托盘菜单开启）。状态存 localStorage：WebGL 上下文丢失自愈重载后能恢复，
+// 避免重载后提示开关丢失导致提示栏卡住不动。
+let hintsEnabled = (() => { try { return localStorage.getItem('petHints') === '1'; } catch { return false; } })();
 let hintCandidates = [];
 let hintAreaId = null;
 let hintManual = false;
-let hintVisits = new Map();
+let hintVisits = new Map(); // 区域 → 被提示选中的次数，用于均衡轮换
+let hintAdvance = false;    // 真实互动发生后强制推进到下一处
+let hintInteractionCount = 0; // 跟踪 controller.state.interactions 变化
 let lastHintSig = '';
 let lastCandidatesKey = '';
+let zeroCandidateTicks = 0; // 候选枯竭（0 或 1）持续轮数：桌宠无手动切姿态 UI，超时主动换 idle 打破停滞
+let lastInteractAt = Date.now(); // 上次真实互动时间，用于判断候选停滞是否因"已点完当前姿态"
 
 function polygonContains(x, y, vertices) {
   let inside = false;
@@ -125,7 +132,7 @@ window.addEventListener('error', e => report({ level: 'error', msg: e.message, s
 window.addEventListener('unhandledrejection', e => report({ level: 'rejection', msg: String(e.reason?.message || e.reason) }));
 
 // 台词字幕显隐（托盘「台词」控制，默认显示）
-let subtitleVisible = true;
+let subtitleVisible = (() => { try { return localStorage.getItem('petSubtitle') !== '0'; } catch { return true; } })();
 function showHint(text) {
   if (!text || !subtitleVisible) return;
   hint.textContent = text.length > 60 ? text.slice(0, 59) + '…' : text;
@@ -204,19 +211,6 @@ function localPoint(event) {
 }
 
 // ---- 互动提示（参考 arthub-viewer-web 的 hint / next 逻辑）----
-// 判断区域是否有可解析的动画/语音反馈（纯参数拖动区没有画面反馈，不进提示）
-function areaHasAction(areaId) {
-  if (Object.hasOwn(basicActions, areaId)) return true;
-  const cfg = catalog.interaction.configs.find(c => c.draw_able_name === areaId);
-  if (!cfg) return false;
-  const t = cfg.action_trigger || {};
-  const acts = [
-    ...(Array.isArray(t.action) ? t.action : [t.action]),
-    ...(t.action_list || []).map(s => s.action),
-  ].filter(Boolean);
-  return acts.some(a => controller.resolve(a));
-}
-
 function findHintPoint(area, gestures) {
   const vs = area.vertices;
   if (!vs.length) return null;
@@ -252,6 +246,36 @@ function hintSig() {
   return [s.busy, s.motionPending, s.interactions, s.idleIndex, app?.screen.width, app?.screen.height].join('|');
 }
 
+// 候选枯竭自救：桌宠是被动观赏、没有手动切换姿态的入口。当当前姿态可互动区被点完
+// （候选 0 或 1）且长时间无新互动时，主动切到下一个 idle 重播，让新的互动分支涌现，
+// 避免停在"暂无可用提示 / 可互动 1/1"反复点同一处。参考查看器由用户手动换姿态，桌宠需自动。
+function maybeRecoverPose(state, candidateCount) {
+  if (state.busy || state.motionPending) return;
+  // 从模型实际拥有的 idle 动画推导可用姿态（idle=0, idle2=2, idle5=5 ...）。
+  // 不能用 react_condition.idle_on：多数角色（如阿尔萨斯）没配该字段，会算出空集合导致无限 +1。
+  const poseSet = new Set([0]);
+  for (const a of (catalog.animations || [])) {
+    const name = typeof a === 'string' ? a : (a?.name || '');
+    const m = /^idle([1-9]\d*)$/i.exec(name);
+    if (m) poseSet.add(Number(m[1]));
+  }
+  const poses = [...poseSet].sort((a, b) => a - b);
+  const exhausted = candidateCount <= 1;
+  const idleSince = Date.now() - lastInteractAt > 7000;
+  if (exhausted && idleSince) zeroCandidateTicks++;
+  else zeroCandidateTicks = 0;
+  if (zeroCandidateTicks >= 4) {
+    // 切到当前姿态的下一个"确实存在动画"的姿态，环回第一个
+    const pos = poses.indexOf(controller.state.idleIndex);
+    const nextIdle = pos < 0 ? poses[0] : poses[(pos + 1) % poses.length];
+    report({ level: 'hint-recover', from: controller.state.idleIndex, to: nextIdle, n: candidateCount, poses: poses.join(',') });
+    controller.setIdle(nextIdle);
+    controller.playIdle();
+    lastInteractAt = Date.now();
+    zeroCandidateTicks = 0;
+  }
+}
+
 function updateHint() {
   if (!controller || !live) return;
   if (!hintsEnabled) {
@@ -270,17 +294,21 @@ function updateHint() {
     return;
   }
   const sig = hintSig();
-  const sigChanged = sig !== lastHintSig;
-  if (!sigChanged && !hintManual && hintMarker.hidden === false) return; // 状态没变则不重算
+  // 每次 tick 都完整重算候选：区域动作后有 4s cooldown、idle 会切换、gesture 随参数变化，
+  // 这些都不一定反映在 sig 里。之前用 hintSig 早退优化会导致 cooldown 到期后候选停在旧值，
+  // 反复点同一处或卡在"暂无可用提示"。15 个区域每秒重算一次开销可忽略。
   lastHintSig = sig;
   hintManual = false;
 
   const source = catalog.interaction.hitAreas;
   const regions = new Map(makeAdapter().polygons().map(a => [a.id, a]));
+  // 对齐参考：完全信任 controller.hintGesture 的判定（内部已做 resolve/allowedAction 检查）。
+  // 之前额外叠加 areaHasAction 二次过滤，会误删部分可互动区（如多步 action_list / 基础触碰区），
+  // 导致某些姿态下候选被裁到 0 而卡住。
   const gestures = new Map();
   for (const area of source) {
     const g = controller.hintGesture(area.id);
-    if (g && areaHasAction(area.id)) gestures.set(area.id, g);
+    if (g) gestures.set(area.id, g);
   }
   const candidates = [];
   for (let i = 0; i < source.length; i++) {
@@ -301,19 +329,34 @@ function updateHint() {
     nextBtn.disabled = true;
     execBtn.disabled = true;
     if (hintCount.textContent !== '当前画面暂无可用提示') hintCount.textContent = '当前画面暂无可用提示';
+    maybeRecoverPose(state, 0);
     return;
   }
+  maybeRecoverPose(state, candidates.length);
   nextBtn.disabled = false;
   execBtn.disabled = false;
-  let pick;
-  if (hintAreaId && candidates.some(p => p.id === hintAreaId) && lastHintSig === sig) {
-    pick = candidates.findIndex(p => p.id === hintAreaId);
-  } else {
-    // 自动轮换：优先选访问次数最少的区域，让每个互动分支都有机会
+  // 对齐参考：真实互动发生后强制推进到下一处，避免反复点同一区域
+  if (state.interactions !== hintInteractionCount) {
+    hintInteractionCount = state.interactions;
+    hintAdvance = true;
+    lastInteractAt = Date.now();
+  }
+  const current = source.findIndex(a => a.id === hintAreaId);
+  let pick = hintAdvance ? -1 : candidates.findIndex(p => p.id === hintAreaId);
+  if (pick < 0) pick = candidates.findIndex(p => p.index > current);
+  if (pick < 0) pick = 0;
+  // 自动轮换：按全局访问次数均衡，保证每个互动分支都被触发过。
+  // 注意不能用姿态 key：动作结束后 idle 常复位，姿态计数随之清零，会导致反复选同一区。
+  if (!hintManual && (hintAdvance || !candidates.some(p => p.id === hintAreaId))) {
     const visits = candidates.map(p => hintVisits.get(p.id) || 0);
     const least = Math.min(...visits);
-    pick = candidates.findIndex(p => (hintVisits.get(p.id) || 0) === least);
+    for (let offset = 0; offset < candidates.length; offset++) {
+      const idx = (pick + offset) % candidates.length;
+      if (visits[idx] === least) { pick = idx; break; }
+    }
   }
+  hintManual = false;
+  hintAdvance = false;
   const point = candidates[pick];
   hintAreaId = point.id;
   hintVisits.set(point.id, (hintVisits.get(point.id) || 0) + 1);
@@ -388,8 +431,12 @@ function executeHint() {
     executing = false;
   }
   showHint('已执行：' + (HINT_LABELS[gesture] || gesture));
+  // 强制推进到下一处；lastHintSig 清空确保下一轮 updateHint 立即重算候选。
+  hintAdvance = true;
   lastHintSig = '';
-  setTimeout(updateHint, 1600); // 互动后刷新提示点
+  // 动作可能持续数秒，busy 期间 updateHint 会早退；用多次延迟刷新覆盖整个动作周期，
+  // 避免动作结束后停在旧候选或"暂无可用提示"。
+  [900, 1800, 3000].forEach(ms => setTimeout(() => { lastHintSig = ''; updateHint(); }, ms));
 }
 
 function bindHintUI() {
@@ -401,6 +448,7 @@ function bindHintUI() {
     const point = hintCandidates[next];
     hintAreaId = point.id;
     hintVisits.set(point.id, (hintVisits.get(point.id) || 0) + 1);
+    hintAdvance = false;
     hintMarker.hidden = false;
     hintText.textContent = HINT_LABELS[point.gesture] || '点这里';
     hintMarker.style.left = point.x + 'px';
@@ -414,12 +462,17 @@ function bindHintUI() {
   window.petAPI?.onCommand?.(cmd => {
     if (cmd?.type === 'hints') {
       hintsEnabled = !!cmd.on;
+      try { localStorage.setItem('petHints', hintsEnabled ? '1' : '0'); } catch {}
       lastHintSig = '';
       updateHint();
     }
     if (cmd?.type === 'subtitle') {
       subtitleVisible = !!cmd.on;
+      try { localStorage.setItem('petSubtitle', subtitleVisible ? '1' : '0'); } catch {}
       if (!subtitleVisible) hint.classList.remove('show'); // 立即隐藏正在显示的台词
+    }
+    if (cmd?.type === 'switch-model' && cmd.id && cmd.id !== MODEL_ID) {
+      loadModel(cmd.id); // 托盘切换角色：热重载模型，不重建窗口/事件绑定
     }
   });
   setInterval(updateHint, 1200);
@@ -548,16 +601,96 @@ function startControllerTick() {
   }
 }
 
-async function main() {
+// 加载 / 热切换模型：只替换模型与控制器，Pixi 应用、事件绑定、ticker 全程只建立一次
+let loadToken = 0;
+async function loadModel(id) {
+  const token = ++loadToken;
+  loading.style.display = '';
+  loading.textContent = '正在加载 ' + id + '…';
+  report({ level: 'switch-start', model: id });
+  // 若 WebGL 上下文已丢失，当前渲染器画不出任何东西，热切换只会“看着没反应”。
+  // 直接重载页面（URL 带目标 model）重建上下文，一步到位恢复。
+  try {
+    const gl = app?.renderer?.gl;
+    if (gl && gl.isContextLost && gl.isContextLost()) {
+      report({ level: 'ctxlost-reload', model: id });
+      let n = 0;
+      try { n = Number(sessionStorage.getItem('ctxReload') || 0); } catch {}
+      if (n < 2) {
+        try { sessionStorage.setItem('ctxReload', String(n + 1)); } catch {}
+        location.replace(location.pathname + '?model=' + encodeURIComponent(id));
+      }
+      return;
+    }
+  } catch {}
   try {
     const [cat, model3] = await Promise.all([
-      getJson(`${BASE}/catalog/${MODEL_ID}.json`),
-      getJson(`${BASE}/models/${MODEL_ID}/${MODEL_ID}.model3.json`),
+      getJson(`${BASE}/catalog/${id}.json`),
+      getJson(`${BASE}/models/${id}/${id}.model3.json`),
     ]);
+    if (token !== loadToken) return; // 期间又有新切换请求，放弃本次
     catalog = cat;
-    report({ level: 'step', msg: 'config loaded' });
+    report({ level: 'step', msg: 'config loaded', model: id });
     rewriteModelPaths(model3);
 
+    // 卸载旧模型（保留 Pixi 应用本体，避免重复绑定事件/渲染循环）
+    stopVoice();
+    if (live) {
+      try { app.stage.removeChild(live); } catch {}
+      try { live.destroy({ children: true, texture: false, baseTexture: false }); } catch {}
+      live = null;
+    }
+    buffers.clear(); // 换角色后语音不同，丢弃旧解码缓存
+
+    // Cubism4ModelSettings 要求 settings.url 为字符串，用于解析 FileReferences 相对路径。
+    model3.url = `${location.origin}${BASE}/models/${id}/${id}.model3.json`;
+    const settings = new PIXI.live2d.Cubism4ModelSettings(model3);
+    settings.resolveURL = f => f; // 路径已是完整本地路径
+    const next = await PIXI.live2d.Live2DModel.from(settings, {
+      autoInteract: false, autoUpdate: true, motionPreload: PIXI.live2d.MotionPreloadStrategy.NONE,
+    });
+    if (token !== loadToken) { try { next.destroy(); } catch {} return; }
+    live = next;
+    MODEL_ID = id;
+    app.stage.addChild(live);
+    live.anchor.set(0.5, 0.5);
+    naturalW = live.internalModel.width;
+    fit();
+
+    internal = live.internalModel;
+    const core = internal.coreModel.getModel();
+    indexes = new Map(core.parameters.ids.map((id, i) => [id, i]));
+    configurePortraitMotions(internal.motionManager, cat, core.parameters);
+
+    hotspots = (cat.interaction?.hitAreas || [])
+      .map(area => ({ ...area, index: internal.getDrawableIndex(area.id) }))
+      .filter(h => h.index >= 0);
+    report({ level: 'step', msg: 'model ready', model: id, hotspots: hotspots.length, total: cat.interaction?.hitAreas?.length || 0 });
+
+    // 对齐参考：favor 取模型内最高好感度门槛，避免 _ex 变体/高门槛动作被误判不可用而漏掉互动。
+    controller = new Live2DController(cat, makeAdapter(), { storage: null, favor: highestFavor(cat) });
+    // 重置提示导航状态，避免沿用上一角色的候选区
+    hintCandidates = []; hintAreaId = null; hintManual = false;
+    hintAdvance = false; hintInteractionCount = 0; zeroCandidateTicks = 0; lastInteractAt = Date.now();
+    hintVisits = new Map(); lastHintSig = ''; lastCandidatesKey = '';
+    hintMarker.hidden = true; hintNav.hidden = true;
+
+    loading.style.display = 'none';
+    showHint((cat.characterName || cat.name || id) + ' · 点击与我互动吧');
+    controller.playIdle();
+    updateHint();
+    try { sessionStorage.removeItem('ctxReload'); } catch {} // 成功渲染一轮，重置上下文丢失计数
+    report({ level: 'switch-done', model: id });
+  } catch (e) {
+    loading.style.display = '';
+    loading.textContent = '加载失败：' + e.message;
+    report({ level: 'fatal', model: id, msg: e.message, stack: String(e.stack || '').slice(0, 500) });
+    console.error(e);
+  }
+}
+
+async function main() {
+  try {
     // 性能：30 帧足够 Live2D 待机丝滑，渲染/GPU/CPU 开销减半；low-power 优先集显省电；
     // 关抗锯齿（透明桌宠以轮廓边缘为主，收益小、开销大）。
     app = new PIXI.Application({
@@ -573,39 +706,25 @@ async function main() {
     stage.appendChild(app.view);
     app.ticker.start();
 
-    loading.textContent = '正在加载立绘…';
-    // Cubism4ModelSettings 要求 settings.url 为字符串，用于解析 FileReferences 相对路径。
-    model3.url = `${location.origin}${BASE}/models/${MODEL_ID}/${MODEL_ID}.model3.json`;
-    const settings = new PIXI.live2d.Cubism4ModelSettings(model3);
-    settings.resolveURL = f => f; // 路径已是完整本地路径
-    live = await PIXI.live2d.Live2DModel.from(settings, {
-      autoInteract: false, autoUpdate: true, motionPreload: PIXI.live2d.MotionPreloadStrategy.NONE,
-    });
-    app.stage.addChild(live);
-    live.anchor.set(0.5, 0.5);
-    naturalW = live.internalModel.width;
-    fit();
+    // WebGL 上下文偶发丢失（GPU 进程重启/显存回收）会让画面永久空白且后续切换都看不到变化。
+    // 监听丢失事件并自动重载页面，用当前 model 参数重建渲染器，实现自愈。
+    // 用 sessionStorage 计数防止 GPU 持续崩溃时无限重载（同一会话最多 2 次）。
+    app.view.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+      report({ level: 'ctxlost', model: MODEL_ID });
+      let n = 0;
+      try { n = Number(sessionStorage.getItem('ctxReload') || 0); } catch {}
+      if (n >= 2) { report({ level: 'ctxlost-giveup' }); return; }
+      try { sessionStorage.setItem('ctxReload', String(n + 1)); } catch {}
+      try { location.replace(location.pathname + '?model=' + encodeURIComponent(MODEL_ID)); } catch {}
+    }, false);
 
-    internal = live.internalModel;
-    const core = internal.coreModel.getModel();
-    indexes = new Map(core.parameters.ids.map((id, i) => [id, i]));
-    configurePortraitMotions(internal.motionManager, cat, core.parameters);
+    await loadModel(MODEL_ID);
 
-    hotspots = (catalog.interaction?.hitAreas || [])
-      .map(area => ({ ...area, index: internal.getDrawableIndex(area.id) }))
-      .filter(h => h.index >= 0);
-    report({ level: 'step', msg: 'model ready', hotspots: hotspots.length, total: catalog.interaction.hitAreas.length });
-
-    controller = new Live2DController(catalog, makeAdapter(), { storage: null, favor: 0 });
     bindInteraction();
     bindDragbar();
     bindHintUI();
     startControllerTick();
-
-    loading.style.display = 'none';
-    showHint('阿尔比恩来朱阁 · 点击与我互动吧');
-    controller.playIdle();
-    updateHint();
   } catch (e) {
     loading.textContent = '加载失败：' + e.message;
     report({ level: 'fatal', msg: e.message, stack: String(e.stack || '').slice(0, 500) });

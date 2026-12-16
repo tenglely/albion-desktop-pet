@@ -21,6 +21,10 @@
       "index.html",
       "pet.mjs",
       "preload.cjs",
+      "manager.html",
+      "manager.mjs",
+      "download-character.cjs",
+      "characters.json",
       "vendor/**/*",
       "assets/**/*",
       "icon.png"
