@@ -12,7 +12,7 @@ app.commandLine.appendSwitch('remote-debugging-port', '18762');
 const ROOT = __dirname;
 const PORT = 18761;
 const SIZE_LIMIT = { min: 200, max: 1100 };
-const state = { hints: true, onTop: true, size: 520 };
+const state = { hints: false, onTop: true, size: 520, subtitle: true };
 let win = null, tray = null, server = null;
 // 窗口存活检查：销毁后的 BrowserWindow 引用非空但任何方法调用都会抛异常
 const winAlive = () => !!win && !win.isDestroyed();
@@ -124,6 +124,8 @@ function buildTray() {
     { type: 'separator' },
     { label: '互动提示', type: 'checkbox', checked: state.hints,
       click: item => { state.hints = item.checked; sendCmd({ type: 'hints', on: item.checked }); buildTray(); } },
+    { label: '台词', type: 'checkbox', checked: state.subtitle,
+      click: item => { state.subtitle = item.checked; sendCmd({ type: 'subtitle', on: item.checked }); buildTray(); } },
     { label: '窗口置顶', type: 'checkbox', checked: state.onTop,
       click: item => { state.onTop = item.checked; if (winAlive()) win.setAlwaysOnTop(item.checked, 'screen-saver'); buildTray(); } },
     { type: 'separator' },

@@ -11,7 +11,10 @@
   #hint {
     position:absolute; left:50%; bottom:14px; transform:translateX(-50%);
     color:#fff; background:rgba(0,0,0,.45); border-radius:12px; padding:4px 12px;
-    font:12px/1.4 system-ui,"Microsoft YaHei",sans-serif; white-space:nowrap;
+    font:12px/1.4 system-ui,"Microsoft YaHei",sans-serif;
+    /* 适配小窗口：限制最大宽度并自动换行，避免长台词溢出背景框 */
+    width:max-content; max-width:calc(100% - 16px); box-sizing:border-box;
+    white-space:normal; text-align:center; word-break:break-word;
     opacity:0; transition:opacity .4s; pointer-events:none; text-shadow:0 1px 2px #000;
     z-index:20;
   }

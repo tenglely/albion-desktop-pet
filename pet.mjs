@@ -26,7 +26,7 @@ let naturalW = 0;
 // ---- 互动提示状态 ----
 const HINT_LABELS = { tap: '点这里', hold: '长按这里', drag: '从这里拖动' };
 const HINT_SAMPLES = [.5, .25, .75, .125, .875, .375, .625, .04, .96];
-let hintsEnabled = true;
+let hintsEnabled = false; // 互动提示默认关闭（由托盘菜单开启）
 let hintCandidates = [];
 let hintAreaId = null;
 let hintManual = false;
@@ -76,9 +76,7 @@ function stopVoice() {
   if (currentVoice) { try { currentVoice.stop(); } catch {} currentVoice = null; }
 }
 
-async function playVoice(cue) {
-  if (!catalog?.voice) return;
-  const clip = voiceClip(catalog, cue, controller?.state?.favor || 0);
+async function playClip(clip) {
   if (!clip?.url) return;
   const localUrl = '/assets' + clip.url;
   try {
@@ -98,8 +96,25 @@ async function playVoice(cue) {
     src.start();
     showHint(clip.text || clip.name);
   } catch (e) {
-    console.warn('语音播放失败', cue, e);
+    console.warn('语音播放失败', clip?.name, e);
   }
+}
+
+async function playVoice(cue) {
+  if (!catalog?.voice) return;
+  await playClip(voiceClip(catalog, cue, controller?.state?.favor || 0));
+}
+
+// 点击没有触发动作时：随机播一条语音（避免连续重复同一条）
+let lastRandomVoice = -1;
+async function playRandomVoice() {
+  const clips = catalog?.voice?.activeClips || [];
+  if (!clips.length) return;
+  let i = Math.floor(Math.random() * clips.length);
+  if (clips.length > 1 && i === lastRandomVoice) i = (i + 1) % clips.length;
+  lastRandomVoice = i;
+  report({ level: 'random-voice', name: clips[i].name, seconds: Math.round(clips[i].seconds || 0) });
+  await playClip(clips[i]);
 }
 
 let hintTimer;
@@ -109,15 +124,18 @@ function report(obj) {
 window.addEventListener('error', e => report({ level: 'error', msg: e.message, src: e.filename, line: e.lineno }));
 window.addEventListener('unhandledrejection', e => report({ level: 'rejection', msg: String(e.reason?.message || e.reason) }));
 
+// 台词字幕显隐（托盘「台词」控制，默认显示）
+let subtitleVisible = true;
 function showHint(text) {
-  if (!text) return;
-  hint.textContent = text.length > 34 ? text.slice(0, 33) + '…' : text;
+  if (!text || !subtitleVisible) return;
+  hint.textContent = text.length > 60 ? text.slice(0, 59) + '…' : text;
   hint.classList.add('show');
   clearTimeout(hintTimer);
   hintTimer = setTimeout(() => hint.classList.remove('show'), 4200);
 }
 
 // ---- adapter：把 controller 的指令接到本地渲染/音频 ----
+let playSeq = 0; // adapter.play 调用计数：检测一次点击是否触发了动作
 function makeAdapter() {
   return {
     sound: (bank, cue, options = {}) => {
@@ -128,6 +146,7 @@ function makeAdapter() {
     play: async (name, loop) => {
       report({ level: 'play', name, loop });
       if (!live || !name) return false;
+      playSeq++; // 记录动作触发，用于判断点击是否产生了动作反馈
       const started = await live.motion(name, 0, 3);
       report({ level: 'play-result', name, started });
       return !!started;
@@ -398,6 +417,10 @@ function bindHintUI() {
       lastHintSig = '';
       updateHint();
     }
+    if (cmd?.type === 'subtitle') {
+      subtitleVisible = !!cmd.on;
+      if (!subtitleVisible) hint.classList.remove('show'); // 立即隐藏正在显示的台词
+    }
   });
   setInterval(updateHint, 1200);
 }
@@ -437,7 +460,7 @@ function bindInteraction() {
     view.setPointerCapture(e.pointerId);
     const p = localPoint(e);
     const hits = makeAdapter().hits(p.x, p.y);
-    pointer = { id: e.pointerId, x: p.x, y: p.y, sx: p.x, sy: p.y, moved: false, hits };
+    pointer = { id: e.pointerId, x: p.x, y: p.y, sx: p.x, sy: p.y, moved: false, hits, playSeqAt: playSeq };
     controller.start(hits, p.x, p.y, { x: look.x, y: look.y });
   });
   view.addEventListener('pointermove', e => {
@@ -453,8 +476,16 @@ function bindInteraction() {
   const release = e => {
     if (!pointer || e.pointerId !== pointer.id) return;
     const p = localPoint(e);
-    controller.end(p.x, p.y, false, pointer.hits);
+    const p0 = pointer;
+    const consumed = controller.end(p.x, p.y, false, p0.hits);
     pointer = null;
+    // 点击（非拖动）但没有触发任何动作（未调用 adapter.play）→ 随机播放一条语音
+    // 注：不能只看 consumed —— 参数区/长按区的释放分支也会 consumed=true 但并无动作播放。
+    const st = controller.state || {};
+    const played = playSeq !== p0.playSeqAt;
+    const random = e.type === 'pointerup' && !p0.moved && !played && !st.busy && !st.motionPending;
+    if (e.type === 'pointerup') report({ level: 'tap', consumed: !!consumed, played, random });
+    if (random) playRandomVoice();
     lastHintSig = '';
     setTimeout(updateHint, 600); // 互动结束后刷新提示
   };
