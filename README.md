@@ -1,11 +1,11 @@
 # 阿尔比恩桌宠 · 香气来朱阁
 
 Windows 桌面 Live2D 宠物，模型与全部互动资源来自 ArtHub 碧蓝航线查看器（`azurlane-interaction` 的 `aerbien_3`，皮肤「香气来朱阁」）。全部资源已本地化，离线可用。
+<img width="370" height="370" alt="b9be5a3a-5878-4848-8111-05b4469bf212" src="https://github.com/user-attachments/assets/8e7155dc-5bfc-4280-a2d4-4b48b26817c7" />
 
 ## 运行
 
 ```bash
-cd F:\日常\zhuochong
 npm start
 ```
 
