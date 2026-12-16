@@ -61,11 +61,6 @@
     padding:2px 10px; font:12px system-ui,"Microsoft YaHei",sans-serif; cursor:pointer;
   }
   #hint-nav button:disabled { opacity:.45; cursor:default; }
-  #hint-nav select {
-    background:rgba(255,255,255,.14); color:#eee; border:1px solid rgba(255,255,255,.25);
-    border-radius:9px; padding:2px 4px; font:12px system-ui,"Microsoft YaHei",sans-serif; cursor:pointer;
-  }
-  #hint-nav select option { color:#222; background:#fff; }
   #hint-nav[hidden] { display:none; }
   #hint-marker[hidden] { display:none; }
 </style>
@@ -76,7 +71,7 @@
 <div id="stage"></div>
 <div id="loading">正在准备阿尔比恩…</div>
 <div id="hint-marker" hidden><span class="dot"></span><span class="label" id="hint-marker-text">点这里</span></div>
-<div id="hint-nav" hidden><span id="hint-count"></span><button id="next-hint" type="button">下一处</button><select id="exec-mode" title="选择执行方式"><option value="auto">按提示执行</option><option value="tap">点一下</option><option value="hold">长按</option><option value="drag">拖动</option></select><button id="exec-hint" type="button">执行</button></div>
+<div id="hint-nav" hidden><span id="hint-count"></span><button id="next-hint" type="button">下一处</button><button id="exec-hint" type="button">执行</button><button id="reset-hint" type="button">重置</button></div>
 <div id="hint">点我互动 · Ctrl+左键/右键拖动移动 · Ctrl+滚轮缩放 · 右下角托盘菜单</div>
 
 <script src="vendor/live2dengine/live2dcubismcore.min.js"></script>

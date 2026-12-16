@@ -16,7 +16,7 @@ const hintNav = document.getElementById('hint-nav');
 const hintCount = document.getElementById('hint-count');
 const nextBtn = document.getElementById('next-hint');
 const execBtn = document.getElementById('exec-hint');
-const execMode = document.getElementById('exec-mode');
+const resetBtn = document.getElementById('reset-hint');
 const tipsBtn = null; // 提示开关已移至托盘菜单，不再显示屏幕按钮
 
 let app, live, internal, controller, catalog, indexes, look = { x: 0, y: 0 };
@@ -372,10 +372,10 @@ function updateHint() {
 let executing = false;
 function executeHint() {
   if (executing || !controller || !live) return;
-  const mode = execMode.value;
   const point = hintCandidates.find(p => p.id === hintAreaId) || hintCandidates[0];
   if (!point) { showHint('当前没有可执行的互动点'); return; }
-  const gesture = mode === 'auto' ? (point.gesture || 'tap') : mode;
+  // 执行方式已固定为「按提示执行」：直接使用当前提示点对应手势
+  const gesture = point.gesture || 'tap';
   const hits = makeAdapter().hits(point.x, point.y);
   if (!hits.length) { showHint('该位置暂不可互动，试试「下一处」'); return; }
   const world = { x: look.x, y: look.y };
@@ -439,6 +439,26 @@ function executeHint() {
   [900, 1800, 3000].forEach(ms => setTimeout(() => { lastHintSig = ''; updateHint(); }, ms));
 }
 
+// 重置互动：清空全部区域状态/冷却/访问次数，回到最初可互动状态，并播放 login 动画
+function resetInteraction() {
+  if (!controller || !live) return;
+  executing = false;
+  hintVisits = new Map();
+  hintAreaId = null;
+  hintManual = false;
+  hintAdvance = false;
+  lastHintSig = '';
+  lastCandidatesKey = '';
+  zeroCandidateTicks = 0;
+  lastInteractAt = Date.now();
+  controller.reset();
+  hintInteractionCount = controller.state.interactions;
+  const played = controller.action('login', { force: true, voice: false });
+  report({ level: 'hint-reset', login: !!played });
+  showHint(played ? '已重置 · 播放登录动画' : '已重置互动');
+  [600, 1500, 3000].forEach(ms => setTimeout(() => { lastHintSig = ''; updateHint(); }, ms));
+}
+
 function bindHintUI() {
   nextBtn.addEventListener('click', () => {
     if (!hintCandidates.length) return;
@@ -459,6 +479,7 @@ function bindHintUI() {
     nextBtn.disabled = false;
   });
   execBtn.addEventListener('click', executeHint);
+  resetBtn.addEventListener('click', resetInteraction);
   window.petAPI?.onCommand?.(cmd => {
     if (cmd?.type === 'hints') {
       hintsEnabled = !!cmd.on;
