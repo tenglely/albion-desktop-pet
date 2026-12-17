@@ -5,6 +5,13 @@ import { configurePortraitMotions } from './vendor/live2dengine/portrait-motion.
 
 // 当前模型：由主进程通过 URL 参数下发，运行时可经托盘「角色切换」热切换
 let MODEL_ID = new URLSearchParams(location.search).get('model') || 'aerbien_3';
+// 高清渲染：高分屏（如 125% DPI）下 resolution:1 会让 canvas buffer 小于物理像素而发虚。
+// 开启后按设备 DPR 提升渲染 buffer，对所有角色生效；默认开启。
+let hiRes = new URLSearchParams(location.search).get('hires') !== '0';
+// 渲染倍率：高清取设备 DPR（封顶 2，兼顾清晰度与显存/性能）；普通固定 1。
+function targetResolution() {
+  return hiRes ? Math.min(2, Math.max(1, window.devicePixelRatio || 1)) : 1;
+}
 const BASE = '/assets/azurlane-interaction';
 const PIXI = window.PIXI;
 const stage = document.getElementById('stage');
@@ -731,6 +738,94 @@ function detectBackdropDrawables() {
   return res;
 }
 
+// 检测「超大纯色蒙层」：部分场景型模型（如 anninvwang_2「隐秘之拥的呼唤」）在 moc3 顶层
+// 放了数个覆盖超大面积的纯黑 ArtMesh（实测顶点坐标达 ±85000，约为声明画布 naturalW=8000 的 20 倍）。
+// 它们既在透明窗口里显示为大块黑底，又把 artBounds 撑大约 20 倍，导致 fit 误判为「场景型超宽模型」
+// 而把整个角色（含人物本体）缩到 0.006 倍、变成画布中央的针尖。
+// 判据（两条同时满足，足够严格，不会误伤正常人物部件）：
+//   1) 模型坐标下顶点跨度 > 2 × naturalW（正常人物部件一般 < 2×naturalW 且贴图有色彩）；
+//   2) 该 drawable 贴图 UV 区域取样近乎纯色黑（RGB 均值 < 30 且最大值 < 60）。
+// 命中项并入 backdropHideDrawables：渲染时隐藏黑底，artBounds 也排除它们，fit 便能按人物本体正确校正。
+function detectOversizedMatte() {
+  const res = new Set();
+  try {
+    const d = internal?.coreModel?.getModel?.()?.drawables;
+    if (!d || !live || !naturalW) return res;
+    const hot = new Set(hotspots.map(h => h.index));
+    const cv = document.createElement('canvas'); cv.width = cv.height = 8;
+    const c2 = cv.getContext('2d', { willReadFrequently: true });
+    const huge = naturalW * 2;
+    const p = new PIXI.Point();
+    for (let i = 0; i < d.count; i++) {
+      if (hot.has(i)) continue;
+      const op = d.opacities ? d.opacities[i] : 1;
+      if (op < 0.5) continue;
+      const uv = d.vertexUvs?.[i];
+      if (!uv || uv.length < 8) continue;
+      let vp; try { vp = internal.getDrawableVertices(i); } catch { continue; }
+      if (!vp || vp.length < 8) continue;
+      let minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9;
+      for (let j = 0; j < vp.length; j += 2) {
+        p.set(vp[j], vp[j + 1]);
+        if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+        if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
+      }
+      if (Math.max(maxX - minX, maxY - minY) <= huge) continue;
+      let u0 = 1, u1 = 0, v0 = 1, v1 = 0;
+      for (let j = 0; j < uv.length; j += 2) {
+        const u = uv[j], v = uv[j + 1];
+        if (u < u0) u0 = u; if (u > u1) u1 = u;
+        if (v < v0) v0 = v; if (v > v1) v1 = v;
+      }
+      const texIdx = d.textureIndices ? d.textureIndices[i] : 0;
+      const src = live.textures?.[texIdx]?.baseTexture?.resource?.source;
+      const iw = src && (src.width || src.naturalWidth), ih = src && (src.height || src.naturalHeight);
+      if (!iw || !ih || u1 <= u0 || v1 <= v0) continue;
+      try {
+        const sx = Math.max(0, Math.floor(u0 * iw)), sy = Math.max(0, Math.floor((1 - v1) * ih));
+        const sw = Math.max(1, Math.min(iw - sx, Math.floor((u1 - u0) * iw))), sh = Math.max(1, Math.min(ih - sy, Math.floor((v1 - v0) * ih)));
+        c2.clearRect(0, 0, 8, 8);
+        c2.drawImage(src, sx, sy, sw, sh, 0, 0, 8, 8);
+        const px = c2.getImageData(0, 0, 8, 8).data;
+        let sum = 0, maxc = 0;
+        for (let k = 0; k < px.length; k += 4) {
+          const r = px[k], g = px[k + 1], b = px[k + 2];
+          sum += (r + g + b) / 3;
+          if (r > maxc) maxc = r; if (g > maxc) maxc = g; if (b > maxc) maxc = b;
+        }
+        const avg = sum / (px.length / 4);
+        if (avg < 30 && maxc < 60) res.add(i);
+      } catch {}
+    }
+  } catch {}
+  return res;
+}
+
+// 隐藏「脱离人物本体、散落在画布四周的大块部件」——按 drawable id 精确特调，零误伤。
+// anninvwang_2「隐秘之拥的呼唤」：除巨型黑底外，还有几块紫色触手/船帆飘在人物两侧，
+// 像孤立碎片。CDP 实测其模型坐标顶点跨度为 11252/7149/3110/2093/1672，
+// 而人物本体部件均 < 1240，据此锁定下面 5 个 ArtMesh。
+// 用 id 白名单而非通用跨度阈值：避免误伤场景型角色的正常大部件。
+const DETACHED_PART_IDS = {
+  anninvwang_2: ['ArtMesh510', 'ArtMesh487', 'ArtMesh5', 'ArtMesh9', 'ArtMesh8'],
+};
+function detectDetachedParts() {
+  const res = new Set();
+  const ids = DETACHED_PART_IDS[MODEL_ID];
+  if (!ids) return res;
+  try {
+    const d = internal?.coreModel?.getModel?.()?.drawables;
+    if (!d || !d.ids) return res;
+    const want = new Set(ids);
+    const hot = new Set(hotspots.map(h => h.index));
+    for (let i = 0; i < d.count; i++) {
+      if (hot.has(i)) continue;
+      if (want.has(d.ids[i])) res.add(i);
+    }
+  } catch {}
+  return res;
+}
+
 async function detectBlackOverlayDrawables() {
   const d = internal?.coreModel?.getModel?.()?.drawables;
   if (!d || !app || !live) return [];
@@ -942,6 +1037,14 @@ function bindHintUI() {
       try { localStorage.setItem('petSubtitle', subtitleVisible ? '1' : '0'); } catch {}
       if (!subtitleVisible) hint.classList.remove('show'); // 立即隐藏正在显示的台词
     }
+    if (cmd?.type === 'hi-res') {
+      const next = !!cmd.on;
+      if (next !== hiRes) {
+        hiRes = next;
+        report({ level: 'hi-res', on: hiRes, res: targetResolution() });
+        fit(); // 应用新 resolution 并重算 canvas buffer（模型/提示位置不变）
+      }
+    }
     if (cmd?.type === 'switch-model' && cmd.id && cmd.id !== MODEL_ID) {
       loadModel(cmd.id); // 托盘切换角色：热重载模型，不重建窗口/事件绑定
     }
@@ -973,7 +1076,9 @@ function sampleAlphaAt(x, y) {
   const gl = app?.renderer?.gl;
   if (!gl) return false;
   const W = app.renderer.width, H = app.renderer.height;
-  const px = Math.floor(x), py = Math.floor(y);
+  const res = app.renderer.resolution || 1;
+  // x/y 是 CSS 逻辑坐标，readPixels 用的是 buffer 像素，需乘渲染倍率
+  const px = Math.floor(x * res), py = Math.floor(y * res);
   if (px < 0 || py < 0 || px >= W || py >= H) return false;
   try {
     // WebGL 帧缓冲原点在左下角，需翻转 y
@@ -1124,8 +1229,12 @@ function fit() {
   if (!live || !app || !naturalW) return;
   // 画布只占模型区（窗口顶部），底部独立区域放台词与提示栏，避免遮挡模型
   const cw = Math.max(1, stage.clientWidth), ch = Math.max(1, stage.clientHeight);
-  if (app.renderer.width !== cw || app.renderer.height !== ch) {
-    app.renderer.resize(cw, ch);
+  const res = targetResolution();
+  // 分辨率或逻辑尺寸变化都要 resize：第三参数 resolution 让 buffer 按倍率放大，
+  // autoDensity 保证 canvas CSS 尺寸仍是逻辑尺寸（不会跟着变大）
+  const bufW = Math.round(cw * res), bufH = Math.round(ch * res);
+  if (app.renderer.width !== bufW || app.renderer.height !== bufH || app.renderer.resolution !== res) {
+    app.renderer.resize(cw, ch, res);
   }
   const baseScale = (app.screen.width / naturalW) * 1.02;
   live.scale.set(baseScale);
@@ -1258,6 +1367,11 @@ async function loadModel(id) {
       .map(area => ({ ...area, index: internal.getDrawableIndex(area.id) }))
       .filter(h => h.index >= 0);
     backdropHideDrawables = detectBackdropDrawables();
+    // 合并超大纯色蒙层（如安妮女王复仇号「隐秘之拥的呼唤」的巨型黑底），
+    // 避免其撑大 artBounds 触发误缩放；渲染隐藏与包围盒排除共用同一集合。
+    for (const i of detectOversizedMatte()) backdropHideDrawables.add(i);
+    // 隐藏散落在画布四周的大块部件（模型专属特调，如安妮女王复仇号的紫色触手/船帆）
+    for (const i of detectDetachedParts()) backdropHideDrawables.add(i);
     if (backdropHideDrawables.size) report({ level: 'step', msg: 'backdrop hidden', model: id, n: backdropHideDrawables.size });
     // 必须在 internal/hotspots 就绪后调用 fit：artBounds 依赖它们，之前放在赋值前导致场景模型首次加载不校正。
     fit();
@@ -1299,7 +1413,9 @@ async function main() {
       autoStart: true,
       antialias: false,
       powerPreference: 'low-power',
-      resolution: 1,
+      // autoDensity：让 canvas CSS 尺寸保持逻辑像素、buffer 按 resolution 放大，高分屏才真正清晰
+      autoDensity: true,
+      resolution: targetResolution(),
     });
     app.ticker.maxFPS = 30;
     stage.appendChild(app.view);

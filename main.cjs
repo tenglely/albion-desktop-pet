@@ -33,6 +33,9 @@ const bootModels = installedModels(CATALOG_DIRS);
 const state = {
   hints: false, onTop: true, size: 520, subtitle: true,
   model: bootModels.includes(saved.model) ? saved.model : 'aerbien_3',
+  // 高清渲染：Windows 高分屏(如 125% DPI)下 resolution:1 会让渲染 buffer 小于物理像素而发虚。
+  // 开启后按设备 DPR 提升 canvas buffer 分辨率，对所有角色生效；默认关闭以省显存。
+  hiRes: saved.hiRes !== false,
 };
 let win = null, tray = null, server = null, managerWin = null;
 // 窗口存活检查：销毁后的 BrowserWindow 引用非空但任何方法调用都会抛异常
@@ -160,7 +163,7 @@ function createWindow() {
   win.webContents.on('render-process-gone', (event, details) => {
     console.log('[render-gone]', JSON.stringify(details));
   });
-  win.loadURL(`http://127.0.0.1:${state.port || PORT}/index.html?model=${encodeURIComponent(state.model)}`);
+  win.loadURL(`http://127.0.0.1:${state.port || PORT}/index.html?model=${encodeURIComponent(state.model)}&hires=${state.hiRes ? 1 : 0}`);
 }
 
 // 角色管理窗口（线上角色下载 / 本地模型切换）
@@ -191,6 +194,14 @@ function buildTray() {
       click: item => { state.hints = item.checked; sendCmd({ type: 'hints', on: item.checked }); buildTray(); } },
     { label: '台词', type: 'checkbox', checked: state.subtitle,
       click: item => { state.subtitle = item.checked; sendCmd({ type: 'subtitle', on: item.checked }); buildTray(); } },
+    // 高分屏下提升渲染分辨率消除发虚；对所有角色生效。默认开启，关闭可省显存。
+    { label: '高清渲染', type: 'checkbox', checked: state.hiRes,
+      click: item => {
+        state.hiRes = item.checked;
+        saveSettings({ ...loadSettings(), hiRes: state.hiRes });
+        sendCmd({ type: 'hi-res', on: state.hiRes });
+        buildTray();
+      } },
     { label: '窗口置顶', type: 'checkbox', checked: state.onTop,
       click: item => { state.onTop = item.checked; if (winAlive()) win.setAlwaysOnTop(item.checked, 'screen-saver'); buildTray(); } },
     { type: 'separator' },
