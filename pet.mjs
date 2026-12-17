@@ -9,6 +9,7 @@ const BASE = '/assets/azurlane-interaction';
 const PIXI = window.PIXI;
 const stage = document.getElementById('stage');
 const loading = document.getElementById('loading');
+const dock = document.getElementById('dock');
 const hint = document.getElementById('hint');
 const hintMarker = document.getElementById('hint-marker');
 const hintText = document.getElementById('hint-marker-text');
@@ -21,6 +22,11 @@ const tipsBtn = null; // 提示开关已移至托盘菜单，不再显示屏幕�
 
 let app, live, internal, controller, catalog, indexes, look = { x: 0, y: 0 };
 let hotspots = [], audioCtx, buffers = new Map(), currentVoice = null;
+// ---- 场景型角色的纯色背景填充板过滤 ----
+// 部分场景型角色（如 sebao_2「布偶熊里面的是……？」）的 moc3 里带有一组覆盖整个画布的纯色矩形 ArtMesh
+// （贴图中一小块纯色被拉伸铺满作为背景衬底），在透明桌宠窗口里会显示为一大块纯色边框。
+// 加载时识别「四边形 + 覆盖大半画布 + 不透明 + 贴图颜色均匀」的图层，若所在部件全是这类图层就常驻隐藏。
+let backdropHideDrawables = new Set();
 // ---- login 动画黑底过滤状态 ----
 let modelTextures = []; // 当前模型贴图 URL（model3.FileReferences.Textures 重写后的本地路径）
 let loginActive = false; // login 动画播放中：期间隐藏大面积纯黑底图
@@ -217,14 +223,109 @@ function localPoint(event) {
 }
 
 // ---- 互动提示（参考 arthub-viewer-web 的 hint / next 逻辑）----
-function findHintPoint(area, gestures) {
+// 可见美术画面的包围盒（画布坐标）：遍历非热区、带贴图、当前不透明的 drawable。
+// 模型里 Touch* 热区是 4 顶点隐形标记，其中一批被摆在画面下方/画布外的空白处
+// （如 TouchDrag7/8/9/13/14、TouchIdle*、TouchDrag18），提示点若落在那里会远离角色，
+// 因此需要用美术包围盒把候选点限制在画面上：热区完全在画面外则跳过。
+function artBounds() {
+  try {
+    const d = internal.coreModel.getModel().drawables;
+    const hot = new Set(hotspots.map(h => h.index));
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    const p = new PIXI.Point();
+    for (let i = 0; i < d.count; i++) {
+      if (hot.has(i) || backdropHideDrawables.has(i)) continue;
+      const uv = d.vertexUvs && d.vertexUvs[i];
+      if (!uv || !uv.length) continue; // 无 UV 的是隐形标记，不算画面
+      if (d.opacities && d.opacities[i] < 0.02) continue; // 当前隐藏的图层不算
+      const vp = internal.getDrawableVertices(i);
+      if (!vp || !vp.length) continue;
+      for (let j = 0; j < vp.length; j += 2) {
+        p.set(vp[j], vp[j + 1]);
+        internal.localTransform.apply(p, p);
+        live.worldTransform.apply(p, p);
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
+      }
+    }
+    if (!(minX <= maxX && minY <= maxY)) return null;
+    return { minX, maxX, minY, maxY };
+  } catch { return null; }
+}
+
+// ---- 底部提示栏贴紧模型 ----
+// 画布是正方形，美术画面上下留有透明空白，操作栏固定贴窗口底部会离模型很远。
+// 按美术包围盒下沿动态定位 #dock：紧贴模型下方并夹在窗口内。
+// 待机时角色/拖尾会上下摆动（实测下沿浮动 40px+），逐帧跟随会让提示栏跟着抖，
+// 因此在加载/缩放后先采样约 4 秒，取中位数下沿作为固定锚点：提示栏稳定且贴近角色，
+// 拖尾偶尔摆到更低处时只是从半透明提示栏后方经过，不影响操作。
+const DOCK_GAP = 4;
+let dockAnchorY = -1; // 美术画面下沿稳定锚点（CSS px），-1 表示尚未采样
+let dockAnchorW = 0;  // 采样时的画布宽度，窗口缩放时按比例换算锚点
+let dockSampling = 0;
+let dockSampleTimer = 0;
+let dockTop = -1;
+function sampleDockAnchor(ms = 4000, settle = 600) {
+  clearTimeout(dockSampling);
+  const t0 = performance.now();
+  const maxSane = stage.clientHeight + 40; // 过滤个别动作帧里飞出画布的特效图层（实测会出现 maxY≈7000 的离群值）
+  const ys = [];
+  const step = () => {
+    if (!live || destroyed) return;
+    const el = performance.now() - t0;
+    if (el >= settle) {
+      const b = artBounds();
+      if (b && b.maxY > 0 && b.maxY <= maxSane) ys.push(b.maxY);
+    }
+    if (el < ms) { dockSampling = setTimeout(step, 120); return; }
+    if (ys.length) {
+      ys.sort((a, b) => a - b);
+      dockAnchorY = ys[Math.floor(ys.length / 2)];
+      dockAnchorW = stage.clientWidth;
+      layoutDock(true);
+    }
+  };
+  step();
+}
+// 窗口缩放/拖动会连续触发 resize：防抖后再重新采样，避免拖动过程中反复重测
+function scheduleDockAnchor(delay = 600) {
+  clearTimeout(dockSampleTimer);
+  dockSampleTimer = setTimeout(() => sampleDockAnchor(), delay);
+}
+function layoutDock(force) {
+  if (!dock) return;
+  const H = window.innerHeight;
+  const h = dock.offsetHeight || 56;
+  let bottom = null;
+  if (dockAnchorY >= 0) {
+    const cw = stage.clientWidth || dockAnchorW || 1;
+    bottom = dockAnchorW ? dockAnchorY * (cw / dockAnchorW) : dockAnchorY;
+  } else if (live) {
+    const b = artBounds();
+    if (b) bottom = b.maxY;
+  }
+  let top = bottom != null ? Math.ceil(bottom) + DOCK_GAP : H - h;
+  top = Math.max(0, Math.min(top, H - h));
+  if (!force && dockTop >= 0 && Math.abs(top - dockTop) < 6) return;
+  dockTop = top;
+  dock.style.top = top + 'px';
+}
+
+function findHintPoint(area, gestures, art) {
   const vs = area.vertices;
   if (!vs.length) return null;
   const w = app.screen.width, h = app.screen.height;
   const xs = vs.map(p => p[0]), ys = vs.map(p => p[1]);
-  const left = Math.max(7, Math.min(...xs)), right = Math.min(w - 7, Math.max(...xs));
+  let left = Math.max(7, Math.min(...xs)), right = Math.min(w - 7, Math.max(...xs));
   // 顶部 34px 是窗口拖动条，提示点避开它
-  const top = Math.max(40, Math.min(...ys)), bottom = Math.min(h - 7, Math.max(...ys));
+  let top = Math.max(40, Math.min(...ys)), bottom = Math.min(h - 7, Math.max(...ys));
+  if (art) {
+    // 只取热区与可见美术画面的交集：热区整个落在画面外（如底部空白区的 TouchDrag7）→ 不给提示
+    left = Math.max(left, art.minX + 2); right = Math.min(right, art.maxX - 2);
+    top = Math.max(top, art.minY + 2); bottom = Math.min(bottom, art.maxY - 2);
+  }
   if (right < left || bottom < top) return null;
   const gesture = gestures.get(area.id);
   const candidate = (x, y) => {
@@ -317,10 +418,11 @@ function updateHint() {
     if (g) gestures.set(area.id, g);
   }
   const candidates = [];
+  const art = artBounds();
   for (let i = 0; i < source.length; i++) {
     const area = regions.get(source[i].id);
     if (!area || !gestures.get(area.id)) continue;
-    const point = findHintPoint(area, gestures);
+    const point = findHintPoint(area, gestures, art);
     if (point) candidates.push({ ...point, index: i });
   }
   hintCandidates = candidates;
@@ -457,16 +559,102 @@ function installLoginOverlayHook() {
     const orig = proto?.doDrawModel;
     if (typeof orig !== 'function') return;
     renderer.doDrawModel = function () {
-      if (!loginActive || !loginHideDrawables.size) return orig.call(this);
+      if (!loginActive && !backdropHideDrawables.size) return orig.call(this);
       const d = internal.coreModel.getModel().drawables;
+      const hide = new Set(backdropHideDrawables);
+      if (loginActive) for (const i of loginHideDrawables) hide.add(i);
+      if (!hide.size) return orig.call(this);
       const saved = [];
-      for (const i of loginHideDrawables) {
+      for (const i of hide) {
         if (i < d.count) { saved.push([i, d.opacities[i]]); d.opacities[i] = 0; }
       }
       try { return orig.call(this); } finally { for (const [i, v] of saved) d.opacities[i] = v; }
     };
     renderer.__petOverlayHooked = true;
   } catch {}
+}
+
+// 识别并返回需要隐藏的纯色背景填充板 drawable 下标。
+// 判定：非热区、当前可见、四边形、屏幕包围盒覆盖大半画布（宽/高 ≥ 80% 或面积 ≥ 25%），
+// 且贴图对应区域颜色均匀、完全不透明；同一部件内所有可见非热区图层都满足时才隐藏整个部件。
+function detectBackdropDrawables() {
+  const res = new Set();
+  try {
+    const d = internal?.coreModel?.getModel?.()?.drawables;
+    if (!d || !app || !live) return res;
+    const W = app.screen.width, H = app.screen.height;
+    if (!W || !H) return res;
+    const hot = new Set(hotspots.map(h => h.index));
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = 8;
+    const c2 = cv.getContext('2d', { willReadFrequently: true });
+    const p = new PIXI.Point();
+    const partFlags = new Map();
+    for (let i = 0; i < d.count; i++) {
+      if (hot.has(i)) continue;
+      const op = d.opacities ? d.opacities[i] : 1;
+      if (op < 0.5) continue;
+      const part = d.parentPartIndices ? d.parentPartIndices[i] : -1;
+      if (part < 0) continue;
+      const uv = d.vertexUvs?.[i];
+      let vp; try { vp = internal.getDrawableVertices(i); } catch { vp = null; }
+      let matte = false;
+      if (uv && uv.length === 8 && vp && vp.length === 8) {
+        let minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9;
+        for (let j = 0; j < 8; j += 2) {
+          p.set(vp[j], vp[j + 1]);
+          internal.localTransform.apply(p, p);
+          live.worldTransform.apply(p, p);
+          if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+          if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
+        }
+        const w = maxX - minX, h = maxY - minY;
+        if (w >= W * 0.8 || h >= H * 0.8 || w * h >= W * H * 0.25) {
+          let u0 = 1, u1 = 0, v0 = 1, v1 = 0;
+          for (let j = 0; j < 8; j += 2) {
+            const u = uv[j], v = uv[j + 1];
+            if (u < u0) u0 = u; if (u > u1) u1 = u;
+            if (v < v0) v0 = v; if (v > v1) v1 = v;
+          }
+          const texIdx = d.textureIndices ? d.textureIndices[i] : 0;
+          const src = live.textures?.[texIdx]?.baseTexture?.resource?.source;
+          const iw = src && (src.width || src.naturalWidth), ih = src && (src.height || src.naturalHeight);
+          if (iw && ih && u1 > u0 && v1 > v0) {
+            try {
+              // Cubism 贴图 V 轴向上，canvas 像素 Y 轴向下；取 UV 区域内部 80% 避免边缘串色
+              const sx = Math.max(0, Math.floor((u0 + (u1 - u0) * 0.1) * iw));
+              const sy = Math.max(0, Math.floor((1 - v1 + (v1 - v0) * 0.1) * ih));
+              const sw = Math.max(1, Math.min(iw - sx, Math.floor((u1 - u0) * 0.8 * iw)));
+              const sh = Math.max(1, Math.min(ih - sy, Math.floor((v1 - v0) * 0.8 * ih)));
+              c2.clearRect(0, 0, 8, 8);
+              c2.drawImage(src, sx, sy, sw, sh, 0, 0, 8, 8);
+              const px = c2.getImageData(0, 0, 8, 8).data;
+              let minR = 255, maxR = 0, minG = 255, maxG = 0, minB = 255, maxB = 0, minA = 255;
+              for (let k = 0; k < px.length; k += 4) {
+                const r = px[k], g = px[k + 1], b = px[k + 2], a = px[k + 3];
+                if (r < minR) minR = r; if (r > maxR) maxR = r;
+                if (g < minG) minG = g; if (g > maxG) maxG = g;
+                if (b < minB) minB = b; if (b > maxB) maxB = b;
+                if (a < minA) minA = a;
+              }
+              if (minA >= 230 && maxR - minR <= 40 && maxG - minG <= 40 && maxB - minB <= 40) matte = true;
+            } catch {}
+          }
+        }
+      }
+      const arr = partFlags.get(part) || [];
+      arr.push(matte);
+      partFlags.set(part, arr);
+    }
+    for (const [part, flags] of partFlags) {
+      if (flags.length && flags.every(Boolean)) {
+        for (let i = 0; i < d.count; i++) {
+          if (d.parentPartIndices?.[i] === part && !hot.has(i)) res.add(i);
+        }
+      }
+    }
+  } catch {}
+  return res;
 }
 
 async function detectBlackOverlayDrawables() {
@@ -673,6 +861,7 @@ function bindHintUI() {
       try { localStorage.setItem('petHints', hintsEnabled ? '1' : '0'); } catch {}
       lastHintSig = '';
       updateHint();
+      layoutDock(true);
     }
     if (cmd?.type === 'subtitle') {
       subtitleVisible = !!cmd.on;
@@ -683,7 +872,80 @@ function bindHintUI() {
       loadModel(cmd.id); // 托盘切换角色：热重载模型，不重建窗口/事件绑定
     }
   });
-  setInterval(updateHint, 1200);
+  setInterval(() => { updateHint(); layoutDock(); }, 1200);
+}
+
+// ---- 透明区域鼠标穿透 ----
+// 窗口是整块正方形（模型四周有大片透明空白），不处理会把下方其他程序的点击也拦掉。
+// 主进程让窗口默认忽略鼠标事件并转发 mousemove；这里在每帧渲染完成后读 1px 像素，
+// 判断指针是否落在可见模型或可操作 UI 上：是则恢复可点击，否则保持穿透。
+// 鼠标按下/拖动窗口期间强制保持可点击，避免拖动中断。
+const ALPHA_HIT = 20; // 可见阈值（0~255），过滤几乎全透明的残留/特效边缘
+let mouseLock = false;
+let ptr = { x: -1, y: -1, inside: false };
+let lastNeedMouse = null;
+let hitDirty = true;
+let lastHitSample = 0;
+const alphaBuf = new Uint8Array(4);
+
+function overlayInteractiveAt(x, y) {
+  const el = document.elementFromPoint(x, y);
+  if (!el || el === stage || el === app?.view || el === document.body || el === document.documentElement) return false;
+  // 顶部拖动条是透明区域：不因它把整条空白带变成可点击；模型可见处下方仍能通过像素检测保持可拖
+  if (el.id === 'dragbar') return false;
+  return true;
+}
+function sampleAlphaAt(x, y) {
+  const gl = app?.renderer?.gl;
+  if (!gl) return false;
+  const W = app.renderer.width, H = app.renderer.height;
+  const px = Math.floor(x), py = Math.floor(y);
+  if (px < 0 || py < 0 || px >= W || py >= H) return false;
+  try {
+    // WebGL 帧缓冲原点在左下角，需翻转 y
+    gl.readPixels(px, H - 1 - py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, alphaBuf);
+    return alphaBuf[3] > ALPHA_HIT;
+  } catch { return false; }
+}
+function applyMouseMode() {
+  let need = true;
+  if (!mouseLock) {
+    if (!ptr.inside) need = false;
+    else if (overlayInteractiveAt(ptr.x, ptr.y)) need = true;
+    else need = sampleAlphaAt(ptr.x, ptr.y);
+  }
+  if (need === lastNeedMouse) return;
+  lastNeedMouse = need;
+  try { window.petAPI?.setIgnoreMouse?.(!need); } catch {}
+}
+function postRenderSample() {
+  if (destroyed || !app) return;
+  const now = performance.now();
+  const elapsed = now - lastHitSample;
+  if (elapsed < 40) return; // 最快 25Hz，避免高频移动时每帧同步读像素
+  if (!hitDirty && elapsed < 120) return;
+  lastHitSample = now;
+  hitDirty = false;
+  applyMouseMode();
+}
+function bindClickThrough() {
+  window.addEventListener('mousemove', e => {
+    ptr.x = e.clientX; ptr.y = e.clientY;
+    ptr.inside = ptr.x >= 0 && ptr.y >= 0 && ptr.x < window.innerWidth && ptr.y < window.innerHeight;
+    hitDirty = true;
+  }, true);
+  document.addEventListener('mouseleave', () => { ptr.inside = false; hitDirty = true; });
+  const lock = () => { mouseLock = true; hitDirty = true; };
+  const unlock = () => { if (mouseLock) { mouseLock = false; hitDirty = true; } };
+  window.addEventListener('pointerdown', lock, true);
+  window.addEventListener('pointerup', unlock, true);
+  window.addEventListener('pointercancel', unlock, true);
+  window.addEventListener('mouseup', unlock, true);
+  window.addEventListener('blur', () => { mouseLock = false; hitDirty = true; });
+  // 每帧渲染完成后采样：此时 WebGL 帧缓冲内容有效（帧提交后会被清空）
+  const renderer = app.renderer;
+  const origRender = renderer.render.bind(renderer);
+  renderer.render = (...args) => { origRender(...args); postRenderSample(); };
 }
 
 // ---- 窗口移动（Ctrl+左键 / 右键拖动，不影响互动）----
@@ -779,17 +1041,57 @@ function bindDragbar() {
 }
 
 // 窗口尺寸变化后：画布跟随窗口大小，模型按画布重新适配
+// 场景型角色（如 buleisite_3「良夜春景」）的 moc 声明画布（naturalW）远小于 drawable 实际顶点范围
+// （实测 12000 声明 vs 75598 实际），只按 naturalW 缩放会让美术内容宽达画布两倍、右侧角色被裁。
+// 因此先按 naturalW 给出基准缩放，再按「实际可见美术包围盒」二次校正：内容溢出画布时按包围盒重算
+// 缩放并把画面中心对齐画布中心；普通立绘模型 artBounds 本就贴合画布，不会触发二次校正。
+const FIT_MARGIN = 12; // 画布四周留白（CSS px），避免边缘贴边裁切
 function fit() {
   if (!live || !app || !naturalW) return;
-  // 画布只占模型区（窗口顶部），底部 --dock-h 独立区域放台词与提示栏，避免遮挡模型
+  // 画布只占模型区（窗口顶部），底部独立区域放台词与提示栏，避免遮挡模型
   const cw = Math.max(1, stage.clientWidth), ch = Math.max(1, stage.clientHeight);
   if (app.renderer.width !== cw || app.renderer.height !== ch) {
     app.renderer.resize(cw, ch);
   }
-  const scale = (app.screen.width / naturalW) * 1.02;
-  live.scale.set(scale);
+  const baseScale = (app.screen.width / naturalW) * 1.02;
+  live.scale.set(baseScale);
   live.x = app.screen.width / 2;
   live.y = app.screen.height / 2;
+  live.updateTransform();
+
+  // 按实际美术包围盒二次校正：仅当内容严重溢出画布时介入（场景型模型）。
+  // 普通立绘因基准 1.02 系数 artBounds 约为画布 1.2 倍，属正常留白范围，不应被缩小。
+  // 场景型模型（如 buleisite_3）实测约为画布 2 倍，需按包围盒重算缩放并居中。
+  try {
+    const art = artBounds();
+    if (art && Number.isFinite(art.minX)) {
+      const artW = art.maxX - art.minX, artH = art.maxY - art.minY;
+      const overflowRatio = Math.max(artW / cw, artH / ch);
+      if (overflowRatio > 1.5) {
+        // artBounds 基于当前 baseScale，先归一化到模型坐标下的原始美术尺寸
+        const modelArtW = artW / baseScale, modelArtH = artH / baseScale;
+        const limitW = cw - FIT_MARGIN * 2, limitH = ch - FIT_MARGIN * 2;
+        const fitScale = Math.min(limitW / modelArtW, limitH / modelArtH);
+        if (Number.isFinite(fitScale) && fitScale > 0) {
+          live.scale.set(fitScale);
+          live.updateTransform();
+          // 重新取包围盒：把可见画面中心平移对齐画布中心（live.x/y 此时仍是旧值）
+          const art2 = artBounds();
+          if (art2 && Number.isFinite(art2.minX)) {
+            const cx = (art2.minX + art2.maxX) / 2, cy = (art2.minY + art2.maxY) / 2;
+            live.x += cw / 2 - cx;
+            live.y += ch / 2 - cy;
+            live.updateTransform();
+          }
+          report({ level: 'fit-scene', model: MODEL_ID, ratio: overflowRatio.toFixed(2), scale: fitScale.toFixed(4) });
+        }
+      }
+    }
+  } catch (e) {
+    report({ level: 'fit-art-error', msg: String(e?.message || e) });
+  }
+  layoutDock(true);
+  scheduleDockAnchor();
 }
 window.addEventListener('resize', fit);
 
@@ -846,6 +1148,7 @@ async function loadModel(id) {
     loginBlackCache = null; // 换模型后重新检测黑底图层
     loginActive = false;
     loginHideDrawables = new Set();
+    backdropHideDrawables = new Set(); // 换模型后重新识别纯色背景填充板
     clearTimeout(loginClearTimer);
 
     // 卸载旧模型（保留 Pixi 应用本体，避免重复绑定事件/渲染循环）
@@ -870,7 +1173,6 @@ async function loadModel(id) {
     app.stage.addChild(live);
     live.anchor.set(0.5, 0.5);
     naturalW = live.internalModel.width;
-    fit();
 
     internal = live.internalModel;
     const core = internal.coreModel.getModel();
@@ -881,6 +1183,10 @@ async function loadModel(id) {
     hotspots = (cat.interaction?.hitAreas || [])
       .map(area => ({ ...area, index: internal.getDrawableIndex(area.id) }))
       .filter(h => h.index >= 0);
+    backdropHideDrawables = detectBackdropDrawables();
+    if (backdropHideDrawables.size) report({ level: 'step', msg: 'backdrop hidden', model: id, n: backdropHideDrawables.size });
+    // 必须在 internal/hotspots 就绪后调用 fit：artBounds 依赖它们，之前放在赋值前导致场景模型首次加载不校正。
+    fit();
     report({ level: 'step', msg: 'model ready', model: id, hotspots: hotspots.length, total: cat.interaction?.hitAreas?.length || 0 });
 
     // 对齐参考：favor 取模型内最高好感度门槛，避免 _ex 变体/高门槛动作被误判不可用而漏掉互动。
@@ -895,6 +1201,9 @@ async function loadModel(id) {
     showHint((cat.characterName || cat.name || id) + ' · 点击与我互动吧');
     controller.playIdle();
     updateHint();
+    dockAnchorY = -1; dockAnchorW = 0; // 换角色后旧锚点失效
+    layoutDock(true);
+    scheduleDockAnchor(0);
     try { sessionStorage.removeItem('ctxReload'); } catch {} // 成功渲染一轮，重置上下文丢失计数
     report({ level: 'switch-done', model: id });
   } catch (e) {
@@ -940,6 +1249,7 @@ async function main() {
     bindInteraction();
     bindDragbar();
     bindHintUI();
+    bindClickThrough();
     startControllerTick();
   } catch (e) {
     loading.textContent = '加载失败：' + e.message;
@@ -948,3 +1258,7 @@ async function main() {
   }
 }
 main();
+
+
+
+

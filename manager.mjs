@@ -128,7 +128,7 @@ api.onDownloadProgress?.(p => {
     const bar = card.querySelector('.bar > i');
     if (bar) bar.style.width = Math.round(p.done / Math.max(1, p.total) * 100) + '%';
   }
-  setStatus(`${p.id}: ${p.label || p.phase} (${p.done}/${p.total})`);
+  setStatus(`${p.id}: ${p.label || p.phase} (${p.done}/${p.total}${p.bytes ? ` · ${(p.bytes / 1048576).toFixed(1)} MB` : ''})`);
 });
 api.onManagerMode?.(m => setMode(m));
 

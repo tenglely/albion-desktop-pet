@@ -9,11 +9,12 @@
   body { -webkit-user-select:none; user-select:none; }
   #stage { position:absolute; left:0; top:0; right:0; bottom:var(--dock-h); overflow:hidden; }
   canvas { display:block; }
-  /* 底部独立区域：台词 + 互动提示工具栏，位于模型画布下方，不遮挡角色 */
+  /* 底部独立区域：台词 + 互动提示工具栏，位于模型画布下方，不遮挡角色。
+     top 由脚本按模型可见画面下沿动态设置（贴近模型，避免中间留大片空白），默认兜底在窗口底部 */
   #dock {
-    position:absolute; left:0; right:0; bottom:0; height:var(--dock-h);
-    display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px;
-    padding:4px 8px 8px; box-sizing:border-box; z-index:60; pointer-events:none;
+    position:absolute; left:0; right:0; top:calc(100% - var(--dock-h));
+    display:flex; flex-direction:column; align-items:center; justify-content:flex-start; gap:6px;
+    padding:0 8px; box-sizing:border-box; z-index:60; pointer-events:none;
   }
   #hint {
     color:#fff; background:rgba(0,0,0,.45); border-radius:12px; padding:4px 12px;
@@ -77,8 +78,8 @@
 <div id="loading">正在准备阿尔比恩…</div>
 <div id="hint-marker" hidden><span class="dot"></span><span class="label" id="hint-marker-text">点这里</span></div>
 <div id="dock">
-  <div id="hint">点我互动 · Ctrl+左键/右键拖动移动 · Ctrl+滚轮缩放 · 右下角托盘菜单</div>
   <div id="hint-nav" hidden><span id="hint-count"></span><button id="next-hint" type="button">下一处</button><button id="exec-hint" type="button">执行</button><button id="reset-hint" type="button">重置</button></div>
+  <div id="hint">点我互动 · Ctrl+左键/右键拖动移动 · Ctrl+滚轮缩放 · 右下角托盘菜单</div>
 </div>
 
 <script src="vendor/live2dengine/live2dcubismcore.min.js"></script>

@@ -8,7 +8,9 @@ const { downloadCharacter, installedModels } = require('./download-character.cjs
 const ROOT = __dirname;
 // 可写数据目录（正式版 app.asar 只读，下载的角色与配置必须写到这里）
 const DATA = app.getPath('userData');
-const ASSETS_DIR = path.join(DATA, 'assets');
+// 开发实例（npm start）：下载的角色直接落到项目目录下的 downloaded-assets/，方便查看与备份；
+// 打包安装版：仍写到 userData/assets。
+const ASSETS_DIR = app.isPackaged ? path.join(DATA, 'assets') : path.join(ROOT, 'downloaded-assets');
 const CATALOG_DIRS = [
   path.join(ASSETS_DIR, 'azurlane-interaction', 'catalog'),
   path.join(ROOT, 'assets', 'azurlane-interaction', 'catalog'),
@@ -35,6 +37,18 @@ const state = {
 let win = null, tray = null, server = null, managerWin = null;
 // 窗口存活检查：销毁后的 BrowserWindow 引用非空但任何方法调用都会抛异常
 const winAlive = () => !!win && !win.isDestroyed();
+
+// ---- 透明区域鼠标穿透 ----
+// 窗口是整块正方形（模型四周有大片透明空白），默认会把下方其他程序的点击也拦掉。
+// 默认让窗口忽略鼠标事件并转发 mousemove；渲染层检测到指针落在可见模型/可操作 UI 上时，
+// 通过 pet-set-ignore 临时关闭穿透，其余区域点击全部落到下方程序。
+let ignoreMouse = null; // null 表示尚未应用过，首次调用必须真正下发
+function setIgnoreMouse(ignore) {
+  ignore = !!ignore;
+  if (!winAlive() || ignoreMouse === ignore) return;
+  ignoreMouse = ignore;
+  try { win.setIgnoreMouseEvents(ignore, { forward: ignore }); } catch {}
+}
 
 // ---- 本地静态服务器（提供 assets / vendor / html），避免 file:// 下 fetch/音频问题 ----
 // 端口被占用时自动向后回退，避免重复启动导致崩溃。
@@ -66,9 +80,14 @@ function startServer(cb) {
     let urlPath = decodeURIComponent(req.url.split('?')[0]);
     if (urlPath === '/') urlPath = '/index.html';
     const rel = urlPath.replace(/^\/+/, '');
-    // 优先 userData（运行时下载的角色），回退内置 asar（初始角色）；拒绝越界路径
-    const safe = p => p === DATA || p === ROOT || p.startsWith(DATA + path.sep) || p.startsWith(ROOT + path.sep);
-    const candidates = [path.join(DATA, rel), path.join(ROOT, rel)].filter(safe);
+    // 优先下载目录（开发版为项目 downloaded-assets/，安装版为 userData/assets），回退内置 asar（初始角色）；拒绝越界路径
+    // 渲染层请求的是 /assets/azurlane-interaction/...，下载目录内直接是 azurlane-interaction/...，需去掉前缀
+    const safe = p => [DATA, ROOT, ASSETS_DIR].some(d => p === d || p.startsWith(d + path.sep));
+    const candidates = [
+      path.join(ASSETS_DIR, rel.replace(/^assets\//, '')),
+      path.join(DATA, rel),
+      path.join(ROOT, rel),
+    ].filter(safe);
     const pick = candidates.find(p => fs.existsSync(p)) || candidates[0];
     if (!pick) { res.writeHead(403); return res.end(); }
     fs.readFile(pick, (err, data) => {
@@ -109,6 +128,7 @@ function setSize(size) {
   const [x, y] = win.getPosition();
   const cx = x + w / 2, cy = y + (h - DOCK_H) / 2;
   state.size = size;
+  dragSize = null; // 尺寸变化后拖动基准失效
   win.setContentSize(size, size + DOCK_H);
   win.setPosition(Math.round(cx - size / 2), Math.round(cy - size / 2));
   buildTray();
@@ -135,6 +155,7 @@ function createWindow() {
     },
   });
   win.setAlwaysOnTop(true, 'screen-saver');
+  setIgnoreMouse(true); // 初始穿透，渲染层首帧后按指针位置接管
   win.on('closed', () => { win = null; });
   win.webContents.on('render-process-gone', (event, details) => {
     console.log('[render-gone]', JSON.stringify(details));
@@ -191,12 +212,37 @@ function createTray() {
 }
 
 // 渲染层 → 主进程
+// 拖动位移做小数累加取整：高 DPI 缩放下 screenX 差值是小数（如 125% 缩放时 -0.8），
+// 非整数坐标直接传给 win.setPosition() 会挂起 Electron 主进程（实测必现），
+// 因此整数部分立即移动、余数留到下次，保证慢速拖动也不丢位移。
+// 另外在 125% 等非整数 DPI 下只调 setPosition 会因坐标取整误差让窗口每次移动都变宽 1~2px
+// （实测拖 40 次 520→574 越拖越大），所以拖动期间用 setBounds 显式锁定宽高。
+let dragAccX = 0, dragAccY = 0;
+let dragSize = null; // 拖动期间锁定的窗口尺寸
 ipcMain.on('pet-drag', (event, dx, dy) => {
-  if (!win) return;
-  const [x, y] = win.getPosition();
-  win.setPosition(x + dx, y + dy);
+  if (!winAlive()) return;
+  const fx = Number(dx), fy = Number(dy);
+  if (!Number.isFinite(fx) || !Number.isFinite(fy)) return;
+  dragAccX += fx; dragAccY += fy;
+  const ix = Math.trunc(dragAccX), iy = Math.trunc(dragAccY);
+  if (!ix && !iy) return;
+  dragAccX -= ix; dragAccY -= iy;
+  const b0 = win.getBounds();
+  // 窗口尺寸被滚轮缩放/手动调整后（差值 > 4px，排除 DPI 取整的 ±2px 抖动）重新取基准尺寸
+  if (!dragSize || Math.abs(b0.width - dragSize.width) > 4 || Math.abs(b0.height - dragSize.height) > 4) {
+    dragSize = { width: b0.width, height: b0.height };
+  }
+  win.setBounds({
+    x: Math.round(b0.x + ix), y: Math.round(b0.y + iy),
+    width: dragSize.width, height: dragSize.height,
+  });
 });
 ipcMain.on('pet-resize', (event, size) => setSize(Number(size) || state.size));
+// 渲染层根据指针命中的画面/UI 切换穿透状态（只接受桌宠窗口的消息）
+ipcMain.on('pet-set-ignore', (event, ignore) => {
+  if (!winAlive() || event.sender !== win.webContents) return;
+  setIgnoreMouse(ignore);
+});
 ipcMain.on('pet-toggle-always-on-top', (event, on) => {
   state.onTop = !!on;
   if (win) win.setAlwaysOnTop(!!on, 'screen-saver');

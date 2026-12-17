@@ -30,17 +30,44 @@ function collectUrls(model3, catalog, audio) {
 
 /**
  * 下载一个角色的全部资源。
+ * 远程 r2.dev 单连接只有 ~40-70KB/s 且每个请求有 1~2.5s 延迟，串行下载一个角色要 3~4 分钟；
+ * 这里改为：配置并行获取 + 大文件（贴图/moc3）按 512KB 分片 + 全局 8 并发连接池。
  * @param {string} id 模型 id（如 aerbien_3）
  * @param {(p:{phase:string,done:number,total:number,bytes:number,label:string})=>void} onProgress
  * @returns {Promise<{files:number,bytes:number,skipped:number}>}
  */
+const DOWNLOAD_CONCURRENCY = 8; // 并发连接数
+const CHUNK_SIZE = 512 * 1024; // 大文件分片大小（字节）
+
+function writeAtomic(dest, buf) {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  const tmp = dest + '.part';
+  fs.writeFileSync(tmp, buf);
+  try { fs.renameSync(tmp, dest); }
+  catch { fs.writeFileSync(dest, buf); try { fs.unlinkSync(tmp); } catch {} }
+}
+
+// 探测文件大小与是否带 Content-Encoding。
+// 注意：r2.dev 会对部分文件（如 .moc3）返回 gzip 编码，此时 Range 分片的是压缩后的字节流，
+// 不能直接拼接还原原文件，这类文件必须整文件下载（交给 fetch 自动解压）。
+async function probeFile(urlPath) {
+  try {
+    const res = await fetch(ROOT + urlPath, { method: 'HEAD', signal: AbortSignal.timeout(20000) });
+    if (!res.ok) return { size: 0, encoded: false };
+    return {
+      size: Number(res.headers.get('content-length') || 0),
+      encoded: !!res.headers.get('content-encoding'),
+    };
+  } catch { return { size: 0, encoded: false }; }
+}
+
 async function downloadCharacter(id, onProgress = () => {}, outRoot) {
   if (!/^[a-z0-9_]+$/i.test(id)) throw new Error('非法角色 id: ' + id);
   // 正式版资源在只读 asar 内，必须写到可写的 userData 目录
   const OUT = outRoot || path.join(__dirname, 'assets');
   fs.mkdirSync(OUT, { recursive: true });
 
-  let done = 0, bytes = 0, skipped = 0;
+  let done = 0, bytes = 0, skipped = 0, configDone = 0;
   const tasks = [];
   const report = (label) => onProgress({ phase: 'download', done, total: tasks.length, bytes, label });
 
@@ -48,42 +75,19 @@ async function downloadCharacter(id, onProgress = () => {}, outRoot) {
     const dest = localPath(OUT, urlPath);
     if (fs.existsSync(dest) && fs.statSync(dest).size > 0) {
       skipped++;
+      configDone++;
       return JSON.parse(fs.readFileSync(dest, 'utf8'));
     }
-    const res = await fetch(ROOT + urlPath);
+    const res = await fetch(ROOT + urlPath, { signal: AbortSignal.timeout(120000) });
     if (!res.ok) {
       if (optional && res.status === 404) return null;
       throw new Error('读取配置失败 ' + urlPath + ' HTTP ' + res.status);
     }
     const buf = Buffer.from(await res.arrayBuffer());
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.writeFileSync(dest, buf);
-    bytes += buf.length; done++;
-    report(urlPath);
+    writeAtomic(dest, buf);
+    bytes += buf.length; configDone++;
+    onProgress({ phase: 'prepare', done: configDone, total: 4, bytes, label: urlPath });
     return JSON.parse(buf.toString('utf8'));
-  }
-
-  async function downloadFile(urlPath, label) {
-    const dest = localPath(OUT, urlPath);
-    if (fs.existsSync(dest) && fs.statSync(dest).size > 0) { skipped++; done++; report(label || urlPath); return; }
-    let lastErr;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        const res = await fetch(ROOT + urlPath, { signal: AbortSignal.timeout(120000) });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const buf = Buffer.from(await res.arrayBuffer());
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, buf);
-        bytes += buf.length; done++;
-        report(label || urlPath);
-        return;
-      } catch (e) {
-        lastErr = e;
-        if (attempt === 2) throw new Error((label || urlPath) + ' 下载失败: ' + e.message);
-        await new Promise(r => setTimeout(r, 800));
-      }
-    }
-    throw lastErr;
   }
 
   onProgress({ phase: 'prepare', done: 0, total: 0, bytes: 0, label: '读取角色配置' });
@@ -93,19 +97,132 @@ async function downloadCharacter(id, onProgress = () => {}, outRoot) {
     `${A}/model-audio/${id}.json`,
     `${A}/models/${id}/${id}.model3.json`,
   ];
-  const [catalog, animators, audio, model3] = [
-    await fetchJson(configPaths[0], false),
-    await fetchJson(configPaths[1], true),
-    await fetchJson(configPaths[2], true),
-    await fetchJson(configPaths[3], false),
-  ];
+  // 四个配置互不依赖，并行获取（省掉 3 次串行延迟）
+  const [catalog, animators, audio, model3] = await Promise.all([
+    fetchJson(configPaths[0], false),
+    fetchJson(configPaths[1], true),
+    fetchJson(configPaths[2], true),
+    fetchJson(configPaths[3], false),
+  ]);
   if (!catalog?.interaction?.hitAreas?.length) throw new Error('该角色无可用互动配置（可能不受桌宠支持）');
 
   const urls = collectUrls(model3, catalog, audio).filter(p => String(p).startsWith(A + '/'));
-  tasks.push(...urls);
-  onProgress({ phase: 'download', done: 0, total: urls.length, bytes, label: `准备下载 ${urls.length} 个资源` });
-  for (const urlPath of urls) await downloadFile(urlPath);
-  onProgress({ phase: 'done', done: urls.length, total: urls.length, bytes, label: '资源下载完成' });
+
+  // 本地已完整存在的文件直接跳过
+  const pending = [];
+  for (const urlPath of urls) {
+    const dest = localPath(OUT, urlPath);
+    if (fs.existsSync(dest) && fs.statSync(dest).size > 0) { skipped++; continue; }
+    pending.push({ urlPath, dest });
+  }
+
+  // 贴图（png）通常占一半以上体积且不会被 CDN 压缩：先并行探测大小，大文件切分片并行拉取
+  const chunkable = pending.filter(f => /\.png$/i.test(f.urlPath));
+  const probes = await Promise.all(chunkable.map(f => probeFile(f.urlPath)));
+  const probeByUrl = new Map(chunkable.map((f, i) => [f.urlPath, probes[i]]));
+
+  const jobs = [];
+  for (const f of pending) {
+    const probe = probeByUrl.get(f.urlPath);
+    const size = probe?.size || 0;
+    if (probe && !probe.encoded && size > CHUNK_SIZE) {
+      f.chunked = true;
+      f.size = size;
+      f.buf = Buffer.allocUnsafe(size);
+      f.partsLeft = Math.ceil(size / CHUNK_SIZE);
+      for (let start = 0; start < size; start += CHUNK_SIZE) {
+        jobs.push({ file: f, urlPath: f.urlPath, range: [start, Math.min(size - 1, start + CHUNK_SIZE - 1)] });
+      }
+    } else {
+      jobs.push({ file: f, urlPath: f.urlPath });
+    }
+  }
+  tasks.length = 0;
+  tasks.push(...jobs);
+  done = 0; // 下载阶段进度按任务重新计数（配置阶段单独用 prepare 上报）
+  onProgress({ phase: 'download', done: 0, total: tasks.length, bytes, label: `准备下载 ${pending.length} 个资源（${jobs.length} 个任务）` });
+
+  async function downloadWhole(file) {
+    const res = await fetch(ROOT + file.urlPath, { signal: AbortSignal.timeout(180000) });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const buf = Buffer.from(await res.arrayBuffer());
+    writeAtomic(file.dest, buf);
+    bytes += buf.length;
+  }
+
+  async function runJob(job) {
+    const f = job.file;
+    if (f.chunked && f.fallbackDone) return; // 已退化为整文件下载
+    const headers = {};
+    if (job.range) headers.Range = `bytes=${job.range[0]}-${job.range[1]}`;
+    const res = await fetch(ROOT + job.urlPath, { headers, signal: AbortSignal.timeout(120000) });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (job.range) {
+      const need = job.range[1] - job.range[0] + 1;
+      if (res.status !== 206 || buf.length !== need || res.headers.get('content-encoding')) {
+        // 分片不可靠（服务端压缩 / 不支持 Range）：交给上层改为整文件下载
+        const err = new Error('分片不可用');
+        err.chunkFallback = true;
+        throw err;
+      }
+      if (f.fallbackDone) return;
+      buf.copy(f.buf, job.range[0]);
+      f.partsLeft--;
+      if (f.partsLeft === 0 && !f.fallbackDone) writeAtomic(f.dest, f.buf);
+    } else {
+      writeAtomic(f.dest, buf);
+    }
+    bytes += buf.length;
+  }
+
+  async function runJobWithRetry(job) {
+    let lastErr;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try { await runJob(job); return; } catch (e) {
+        if (e.chunkFallback) throw e;
+        lastErr = e;
+        if (attempt === 2) throw new Error((job.label || job.urlPath) + ' 下载失败: ' + e.message);
+        await new Promise(r => setTimeout(r, 800));
+      }
+    }
+    throw lastErr;
+  }
+
+  let cursor = 0, failed = null;
+  async function worker() {
+    while (!failed) {
+      const job = jobs[cursor++];
+      if (!job) return;
+      try {
+        await runJobWithRetry(job);
+        done++;
+        report(job.urlPath);
+      } catch (e) {
+        if (e.chunkFallback && job.file.chunked) {
+          try {
+            if (!job.file.fallbackDone) {
+              job.file.fallbackDone = true;
+              await downloadWhole(job.file);
+            }
+            done++;
+            report(job.urlPath);
+            continue;
+          } catch (e2) {
+            failed = new Error(job.urlPath + ' 下载失败: ' + e2.message);
+            return;
+          }
+        }
+        failed = e;
+        return;
+      }
+    }
+  }
+  if (jobs.length) {
+    await Promise.all(Array.from({ length: Math.min(DOWNLOAD_CONCURRENCY, jobs.length) }, worker));
+  }
+  if (failed) throw failed;
+  onProgress({ phase: 'done', done: tasks.length, total: tasks.length, bytes, label: '资源下载完成' });
   return { files: urls.length + 4, bytes, skipped };
 }
 
