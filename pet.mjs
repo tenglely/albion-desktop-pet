@@ -267,6 +267,19 @@ let dockAnchorW = 0;  // 采样时的画布宽度，窗口缩放时按比例换�
 let dockSampling = 0;
 let dockSampleTimer = 0;
 let dockTop = -1;
+// 用户拖动偏移：把操作栏(#hint-nav)与台词栏(#hint)作为 #dock 内整体一起移动。
+// 以「采样时窗口宽高的比例」存储，窗口缩放后位置按相对比例保持；null 表示跟随自动锚点。
+const DOCK_POS_KEY = 'petDockPos';
+let dockUserPos = null; // { fx, fy }：dock 左上角相对窗口宽/高的比例（0~1）
+try {
+  const raw = JSON.parse(localStorage.getItem(DOCK_POS_KEY) || 'null');
+  if (raw && Number.isFinite(raw.fx) && Number.isFinite(raw.fy)) {
+    dockUserPos = { fx: Math.max(0, Math.min(1, raw.fx)), fy: Math.max(0, Math.min(1, raw.fy)) };
+  }
+} catch {}
+function saveDockUserPos() {
+  try { localStorage.setItem(DOCK_POS_KEY, JSON.stringify(dockUserPos)); } catch {}
+}
 function sampleDockAnchor(ms = 4000, settle = 600) {
   clearTimeout(dockSampling);
   const t0 = performance.now();
@@ -296,21 +309,82 @@ function scheduleDockAnchor(delay = 600) {
 }
 function layoutDock(force) {
   if (!dock) return;
-  const H = window.innerHeight;
+  const W = window.innerWidth, H = window.innerHeight;
   const h = dock.offsetHeight || 56;
-  let bottom = null;
-  if (dockAnchorY >= 0) {
-    const cw = stage.clientWidth || dockAnchorW || 1;
-    bottom = dockAnchorW ? dockAnchorY * (cw / dockAnchorW) : dockAnchorY;
-  } else if (live) {
-    const b = artBounds();
-    if (b) bottom = b.maxY;
+  let top;
+  if (dockUserPos) {
+    // 用户自定义位置：按窗口比例换算，拖动/缩放窗口时保持在相对位置
+    top = Math.round(dockUserPos.fy * H);
+  } else {
+    let bottom = null;
+    if (dockAnchorY >= 0) {
+      const cw = stage.clientWidth || dockAnchorW || 1;
+      bottom = dockAnchorW ? dockAnchorY * (cw / dockAnchorW) : dockAnchorY;
+    } else if (live) {
+      const b = artBounds();
+      if (b) bottom = b.maxY;
+    }
+    top = bottom != null ? Math.ceil(bottom) + DOCK_GAP : H - h;
   }
-  let top = bottom != null ? Math.ceil(bottom) + DOCK_GAP : H - h;
   top = Math.max(0, Math.min(top, H - h));
-  if (!force && dockTop >= 0 && Math.abs(top - dockTop) < 6) return;
+  // 水平偏移：用户拖动后按 fx 比例换算 translateX，窗口缩放时保持相对位置
+  const shiftX = dockUserPos ? Math.round((dockUserPos.fx - 0.5) * W) : 0;
+  if (!force && dockTop >= 0 && Math.abs(top - dockTop) < 6 && dockShiftX === shiftX) return;
   dockTop = top;
+  dockShiftX = shiftX;
   dock.style.top = top + 'px';
+  dock.style.transform = shiftX ? `translateX(${shiftX}px)` : '';
+}
+let dockShiftX = null;
+
+// ---- 操作栏 + 台词栏整体拖动 ----
+// 把手 #dock-grip 与 #hint-nav、#hint 同处 #dock 容器，拖动把手即整体一起移动。
+function bindDockDrag() {
+  const grip = document.getElementById('dock-grip');
+  if (!grip) return;
+  let dragging = false, startX = 0, startY = 0, baseTop = 0, moved = false;
+  grip.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragging = true; moved = false;
+    startX = e.clientX; startY = e.clientY;
+    baseTop = dock.getBoundingClientRect().top;
+    grip.setPointerCapture(e.pointerId);
+  });
+  grip.addEventListener('pointermove', e => {
+    if (!dragging) return;
+    const dx = e.clientX - startX, dy = e.clientY - startY;
+    if (Math.abs(dx) < 2 && Math.abs(dy) < 2 && !moved) return;
+    moved = true;
+    const W = window.innerWidth, H = window.innerHeight;
+    const h = dock.offsetHeight || 56;
+    // 纵向：以当前 dock 矩形为基准，限制在窗口内
+    let top = Math.max(0, Math.min(baseTop + dy, H - h));
+    // 横向：dock 宽度撑满窗口，用 transform 平移实现水平移动，限制在 ±窗口内
+    let left = Math.max(-W / 2, Math.min(W / 2, dx));
+    dock.style.top = Math.round(top) + 'px';
+    dock.style.transform = `translateX(${Math.round(left)}px)`;
+    dockTop = top;
+    // 记录为窗口比例（dock 中心 x = W/2 + left，归一化到 0~1）
+    dockUserPos = { fx: (W / 2 + left) / W, fy: top / H };
+  });
+  const end = e => {
+    if (!dragging) return;
+    dragging = false;
+    try { grip.releasePointerCapture(e.pointerId); } catch {}
+    if (moved) saveDockUserPos();
+  };
+  grip.addEventListener('pointerup', end);
+  grip.addEventListener('pointercancel', end);
+  grip.addEventListener('dblclick', e => {
+    e.preventDefault(); e.stopPropagation();
+    dockUserPos = null;
+    saveDockUserPos();
+    dock.style.transform = '';
+    dockTop = -1;
+    layoutDock(true);
+  });
 }
 
 function findHintPoint(area, gestures, art) {
@@ -1249,6 +1323,7 @@ async function main() {
     bindInteraction();
     bindDragbar();
     bindHintUI();
+    bindDockDrag();
     bindClickThrough();
     startControllerTick();
   } catch (e) {

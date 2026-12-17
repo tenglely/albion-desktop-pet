@@ -69,6 +69,15 @@
   #hint-nav button:disabled { opacity:.45; cursor:default; }
   #hint-nav[hidden] { display:none; }
   #hint-marker[hidden] { display:none; }
+
+  /* dock 拖动把手：按住一起移动操作栏(#hint-nav)与台词栏(#hint)，双击复位到模型下方 */
+  #dock-grip {
+    pointer-events:auto; cursor:move; user-select:none; touch-action:none;
+    color:rgba(255,233,176,.7); font:12px/1.2 system-ui,"Microsoft YaHei",sans-serif;
+    letter-spacing:1px; padding:2px 12px; border-radius:10px;
+    background:rgba(0,0,0,.38); transition:color .2s,background .2s;
+  }
+  #dock-grip:hover { color:#ffe9b0; background:rgba(0,0,0,.6); }
 </style>
 </head>
 <body>
@@ -78,6 +87,7 @@
 <div id="loading">正在准备阿尔比恩…</div>
 <div id="hint-marker" hidden><span class="dot"></span><span class="label" id="hint-marker-text">点这里</span></div>
 <div id="dock">
+  <div id="dock-grip" title="拖动：一起移动操作栏和台词栏 · 双击复位">⠿ 拖动</div>
   <div id="hint-nav" hidden><span id="hint-count"></span><button id="next-hint" type="button">下一处</button><button id="exec-hint" type="button">执行</button><button id="reset-hint" type="button">重置</button></div>
   <div id="hint">点我互动 · Ctrl+左键/右键拖动移动 · Ctrl+滚轮缩放 · 右下角托盘菜单</div>
 </div>
