@@ -22,6 +22,9 @@ function collectUrls(model3, catalog, audio) {
   for (const p of f.Textures || []) if (p) files.add(p);
   for (const group of Object.values(f.Motions || {})) for (const c of group || []) if (c?.File) files.add(c.File);
   for (const clip of catalog?.voice?.activeClips || []) if (clip?.url) files.add(clip.url);
+  // 语音的真正来源是 model-audio/voice：不少角色 catalog.voice 为空，
+  // 只按 catalog 收集会漏掉全部语音文件（下载后互动静音）。
+  for (const clip of audio?.voice?.activeClips || []) if (clip?.url) files.add(clip.url);
   for (const bank of ['se-skin', 'se-skininteractive']) {
     for (const clip of audio?.soundBanks?.[bank] || []) if (clip?.url) files.add(clip.url);
   }

@@ -70,6 +70,7 @@ node --check pet.mjs   # 改完渲染层后必做的语法检查（只校验语�
 9. **高清渲染**：托盘「高清渲染」控制 `hiRes`（URL `hires` 参数），`targetResolution()` 取 `min(2, DPR)`；PIXI 开启 `autoDensity`，resize 时 `app.renderer.resize(cw, ch, res)`（不要漏掉第三参）。
 10. **WebGL 自愈**：`webglcontextlost` 监听与 `loadModel` 里的上下文丢失判断会用 `sessionStorage.ctxReload` 限次重载页面；不要把模型绑定状态做成不可重入的全局单例。
 11. **性能约定**：`app.ticker.maxFPS = 30`，`antialias:false`，`powerPreference:'low-power'`；`startControllerTick` 按活跃度在 30/20 FPS 间切换（`FPS_ACTIVE/FPS_IDLE/ACTIVE_WINDOW`）。
+12. **语音数据源**：以 `model-audio/<id>.json` 的 `voice` / `voiceBank` 为准（`pet.mjs` 加载时合并进 catalog）；相当一部分角色的 `catalog.voice` 是空的，只读 catalog 会导致全部互动静音。`download-character.cjs` 必须同时收集 `model-audio.voice.activeClips` 的 wav URL，否则下载后文件缺失。`voiceClip()` 只按 cue/name 匹配；`touch_idleN`、`touch_dragN` 等动作在源数据里没有专属台词，匹配不到时会上报 `voice-miss`，并非代码漏配。`decodeAudio` 用在途 Promise 去重，避免同一帧多次请求同一条语音。
 
 ## 调试与验证
 

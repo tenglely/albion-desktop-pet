@@ -89,13 +89,20 @@ function rewriteModelPaths(settings) {
   return settings;
 }
 
+// 同一条语音可能在一帧内被多个事件同时请求；复用在途 Promise，避免重复 fetch/叠播。
+const pendingDecodes = new Map();
 async function decodeAudio(url) {
   if (buffers.has(url)) return buffers.get(url);
-  const res = await fetch(url);
-  if (!res.ok) throw new Error('音频读取失败 ' + res.status);
-  const buf = await audioCtx.decodeAudioData(await res.arrayBuffer());
-  buffers.set(url, buf);
-  return buf;
+  if (pendingDecodes.has(url)) return pendingDecodes.get(url);
+  const task = (async () => {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error('音频读取失败 ' + res.status);
+    const buf = await audioCtx.decodeAudioData(await res.arrayBuffer());
+    buffers.set(url, buf);
+    return buf;
+  })();
+  pendingDecodes.set(url, task);
+  try { return await task; } finally { pendingDecodes.delete(url); }
 }
 
 function stopVoice() {
@@ -128,7 +135,19 @@ async function playClip(clip) {
 
 async function playVoice(cue) {
   if (!catalog?.voice) return;
-  await playClip(voiceClip(catalog, cue, controller?.state?.favor || 0));
+  let clip = voiceClip(catalog, cue, controller?.state?.favor || 0);
+  // favor 恒为最高只为放开 _ex 动作（本作并无 _ex 动画），语音因此可能选中很短的誓约版
+  // （如 touch_head_ex1100 仅 9s，而动画 25s），造成后半段长时间静音。
+  // 若选中的台词明显短于当前动画、且普通版更完整，则改用普通版铺满动画。
+  const duration = Number(controller?.duration) || 0;
+  if (clip && duration > 12 && (clip.seconds || 0) < duration * 0.6) {
+    const normal = voiceClip(catalog, cue, 0);
+    if (normal && (normal.seconds || 0) > (clip.seconds || 0)) clip = normal;
+  }
+  // 语音数据本身不存在对应 cue（如 touch_idleN / touch_dragN 在原游戏里就没有专属台词）时，
+  // 明确上报，便于区分「没匹配上」和「真的没语音」。
+  if (!clip) report({ level: 'voice-miss', cue, model: MODEL_ID });
+  await playClip(clip);
 }
 
 // 点击没有触发动作时：随机播一条语音（避免连续重复同一条）
@@ -1120,7 +1139,7 @@ function resetInteraction() {
   loginClearTimer = setTimeout(() => { loginActive = false; loginHideDrawables = new Set(); }, 40000); // 兜底：被打断也要恢复
   setTimeout(ensureLoginOverlayFilter, 600);
   const played = controller.action('login', {
-    force: true, voice: false,
+    force: true,
     onComplete: () => {
       controller.playIdle();
       // login 播完时翅膀/特效等参数会停在展开姿态，而 idle 不含这些参数曲线，画面会被残留图层挡住。
@@ -1491,13 +1510,20 @@ async function loadModel(id) {
     }
   } catch {}
   try {
-    const [cat, model3] = await Promise.all([
+    const [cat, model3, audioCfg] = await Promise.all([
       getJson(`${BASE}/catalog/${id}.json`),
       getJson(`${BASE}/models/${id}/${id}.model3.json`),
+      // 语音权威数据在 model-audio/<id>.json：部分角色 catalog.voice 是空的
+      // （如星灯堡/吾妻/新农等 18 个已下载角色），只读 catalog 会导致全部互动静音。
+      getJson(`${BASE}/model-audio/${id}.json`).catch(() => null),
     ]);
     if (token !== loadToken) return; // 期间又有新切换请求，放弃本次
+    if (audioCfg?.voice?.activeClips?.length) {
+      cat.voice = audioCfg.voice;
+      cat.voiceBank = audioCfg.voiceBank || cat.voiceBank;
+    }
     catalog = cat;
-    report({ level: 'step', msg: 'config loaded', model: id });
+    report({ level: 'step', msg: 'config loaded', model: id, voiceClips: cat.voice?.activeClips?.length || 0 });
     rewriteModelPaths(model3);
     modelTextures = (model3.FileReferences?.Textures || []).slice();
     loginBlackCache = null; // 换模型后重新检测黑底图层
@@ -1516,6 +1542,7 @@ async function loadModel(id) {
       live = null;
     }
     buffers.clear(); // 换角色后语音不同，丢弃旧解码缓存
+    pendingDecodes.clear();
 
     // Cubism4ModelSettings 要求 settings.url 为字符串，用于解析 FileReferences 相对路径。
     model3.url = `${location.origin}${BASE}/models/${id}/${id}.model3.json`;
