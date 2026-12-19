@@ -260,7 +260,7 @@ function artBounds() {
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     const p = new PIXI.Point();
     for (let i = 0; i < d.count; i++) {
-      if (hot.has(i) || backdropHideDrawables.has(i)) continue;
+      if (hot.has(i) || backdropHideDrawables.has(i) || artExcludeIdx.has(i)) continue;
       const uv = d.vertexUvs && d.vertexUvs[i];
       if (!uv || !uv.length) continue; // 无 UV 的是隐形标记，不算画面
       if (d.opacities && d.opacities[i] < 0.02) continue; // 当前隐藏的图层不算
@@ -946,6 +946,23 @@ function detectOversizedMatte() {
 const DETACHED_PART_IDS = {
   anninvwang_2: ['ArtMesh510', 'ArtMesh487', 'ArtMesh5', 'ArtMesh9', 'ArtMesh8'],
 };
+
+// 从美术包围盒采样中排除的图层（仍正常渲染）：这类图层常驻可见但远离主体（实测 xinzexi_3
+// 的 ArtMesh205/206 顶点在 x≈-2万，而主体约 ±8000），会把 artBounds 撑大数倍，
+// 使 fit 误判为超宽场景并把整个模型缩成针尖、提示点也落到画布空白处。
+// 影响 artBounds 的所有用途（fit / 提示点 / dock 贴紧），零误伤其他模型。
+const ART_EXCLUDE_IDS = {
+  xinzexi_3: ['ArtMesh205', 'ArtMesh206'],
+};
+let artExcludeIdx = new Set();
+function updateArtExclude() {
+  artExcludeIdx = new Set();
+  const ids = ART_EXCLUDE_IDS[MODEL_ID];
+  if (!ids || !internal?.coreModel?.getModel?.()?.drawables?.ids) return;
+  const want = new Set(ids);
+  const d = internal.coreModel.getModel().drawables;
+  for (let i = 0; i < d.count; i++) if (want.has(d.ids[i])) artExcludeIdx.add(i);
+}
 function detectDetachedParts() {
   const res = new Set();
   const ids = DETACHED_PART_IDS[MODEL_ID];
@@ -1412,6 +1429,7 @@ const FIT_MARGIN = 12; // 画布四周留白（CSS px），避免边缘贴边裁
 // 后续窗口缩放/切分辨率复用同一基准。否则某次 resize 恰好落在动作特效帧上（如拖拽动作把
 // 黑幕拉出 7 倍包围盒）会把整个模型永久误缩成针尖。
 let fitBoxModel = null; // { w, h, dx, dy }：模型单位尺寸；dx/dy 为美术中心相对 live 锚点的模型坐标偏移
+let fitResampleTimer = null; // 入场特效消散后重采样干净基准的定时器
 function computeFitBox(baseScale) {
   const art = artBounds();
   if (!art || !Number.isFinite(art.minX)) return null;
@@ -1532,6 +1550,7 @@ async function loadModel(id) {
     loginActive = false;
     loginHideDrawables = new Set();
     backdropHideDrawables = new Set(); // 换模型后重新识别纯色背景填充板
+    artExcludeIdx = new Set(); // 换模型后重算包围盒排除集
     clearTimeout(loginClearTimer);
 
     // 卸载旧模型（保留 Pixi 应用本体，避免重复绑定事件/渲染循环）
@@ -1574,6 +1593,7 @@ async function loadModel(id) {
     // 隐藏散落在画布四周的大块部件（模型专属特调，如安妮女王复仇号的紫色触手/船帆）
     for (const i of detectDetachedParts()) backdropHideDrawables.add(i);
     if (backdropHideDrawables.size) report({ level: 'step', msg: 'backdrop hidden', model: id, n: backdropHideDrawables.size });
+    updateArtExclude(); // 模型专属：从包围盒采样排除远离主体的装饰图层（渲染保留）
     // 必须在 internal/hotspots 就绪后调用 fit：artBounds 依赖它们，之前放在赋值前导致场景模型首次加载不校正。
     fit();
     report({ level: 'step', msg: 'model ready', model: id, hotspots: hotspots.length, total: cat.interaction?.hitAreas?.length || 0 });
@@ -1593,6 +1613,18 @@ async function loadModel(id) {
     dockAnchorY = -1; dockAnchorW = 0; // 换角色后旧锚点失效
     layoutDock(true);
     scheduleDockAnchor(0);
+    // 入场/待机首帧里，部分模型的巨型特效图层（如水花、聚焦线、蓝天副层）opacity 尚>0，
+    // 会把 fitBoxModel 首次采样撑大数倍（实测 xinzexi_3 达 naturalW 的 6.5 倍），
+    // 使模型被永久缩到针尖、放大窗口也无用。等特效消散后用干净帧重采样一次基准。
+    // 真实场景型模型（如 buleisite_3）稳定帧仍保留大内容，重采样不影响其正确判定。
+    clearTimeout(fitResampleTimer);
+    const resampleToken = loadToken;
+    fitResampleTimer = setTimeout(() => {
+      if (destroyed || token !== resampleToken || !live) return;
+      fitBoxModel = null;
+      fit();
+      report({ level: 'fit-resampled', model: id, scale: live.scale.x.toFixed(5) });
+    }, 1400);
     try { sessionStorage.removeItem('ctxReload'); } catch {} // 成功渲染一轮，重置上下文丢失计数
     report({ level: 'switch-done', model: id });
   } catch (e) {
