@@ -28,6 +28,12 @@ app.commandLine.appendSwitch('remote-debugging-port', '18762');
 const PORT = 18761;
 const SIZE_LIMIT = { min: 200, max: 1100 };
 const DOCK_H = 92; // 底部独立控制区高度（台词/互动提示栏），窗口总高 = 模型尺寸 + DOCK_H
+// ---- 角色缩略图磁盘缓存 ----
+// 角色管理页每次打开会请求上百张缩略图，之前每次都直接回源（GitHub Pages）实时加载。
+// 改为：优先读 userData/thumb-cache 下缓存；未命中（例如新拉取的角色）才实时拉取并落盘。
+const THUMB_DIR = path.join(DATA, 'thumb-cache');
+const THUMB_URL = 'https://talors1225.github.io/arthub-viewer-web/thumbs/azurlane/';
+const thumbMiss = new Set(); // 本会话内确认 404 的缩略图，避免反复回源
 const saved = loadSettings();
 const bootModels = installedModels(CATALOG_DIRS);
 const state = {
@@ -61,6 +67,49 @@ const MIME = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.wav': 'audio/wav', '.moc3': 'application/octet-stream',
   '.css': 'text/css; charset=utf-8',
 };
+// 缩略图：命中本地缓存直接回；未命中才实时拉取，成功后写入缓存供后续复用
+function serveThumb(req, res) {
+  const m = /^\/thumb\/([a-z0-9_]+)\.webp$/i.exec(req.url.split('?')[0]);
+  if (!m) { res.writeHead(400, { 'Content-Type': 'text/plain' }); return res.end('bad thumb'); }
+  const id = m[1];
+  const file = path.join(THUMB_DIR, id + '.webp');
+  const send = (buf) => {
+    res.writeHead(200, {
+      'Content-Type': 'image/webp',
+      'Cache-Control': 'public, max-age=31536000, immutable',
+      'Access-Control-Allow-Origin': '*',
+    });
+    res.end(buf);
+  };
+  try {
+    if (fs.existsSync(file)) {
+      const buf = fs.readFileSync(file);
+      if (buf.length) return send(buf);
+    }
+  } catch {}
+  if (thumbMiss.has(id)) { res.writeHead(404); return res.end(); }
+  fetch(THUMB_URL + id + '.webp', { signal: AbortSignal.timeout(15000) })
+    .then(async r => {
+      if (!r.ok) {
+        if (r.status === 404) thumbMiss.add(id);
+        res.writeHead(r.status === 404 ? 404 : 502);
+        return res.end();
+      }
+      const ct = r.headers.get('content-type') || '';
+      if (!/^image\//i.test(ct)) { res.writeHead(502); return res.end(); }
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (!buf.length) { res.writeHead(502); return res.end(); }
+      try {
+        fs.mkdirSync(THUMB_DIR, { recursive: true });
+        const tmp = file + '.part';
+        fs.writeFileSync(tmp, buf);
+        fs.renameSync(tmp, file);
+      } catch { try { fs.writeFileSync(file, buf); } catch {} }
+      send(buf);
+    })
+    .catch(() => { res.writeHead(502); res.end(); });
+}
+
 function startServer(cb) {
   let port = PORT;
   const tryNext = () => {
@@ -80,6 +129,7 @@ function startServer(cb) {
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
       return res.end(global.__petReport || '(no report)');
     }
+    if (req.url.startsWith('/thumb/')) return serveThumb(req, res);
     let urlPath = decodeURIComponent(req.url.split('?')[0]);
     if (urlPath === '/') urlPath = '/index.html';
     const rel = urlPath.replace(/^\/+/, '');

@@ -47,6 +47,25 @@ function writeAtomic(dest, buf) {
   catch { fs.writeFileSync(dest, buf); try { fs.unlinkSync(tmp); } catch {} }
 }
 
+// 网络瞬时失败（代理抖动、TLS 重置、连接超时）很常见：直连 R2 偶发一次 fetch failed，
+// 此前配置阶段只请求一次，失败即整体中止（界面只显示“下载失败：fetch failed”）。
+// 统一做重试并把底层原因带出来，避免偶发抖动导致整个角色下载不了。
+async function fetchRetry(url, { headers, timeout = 120000, tries = 3 } = {}) {
+  let lastErr;
+  for (let attempt = 1; attempt <= tries; attempt++) {
+    try {
+      return await fetch(url, { headers, signal: AbortSignal.timeout(timeout) });
+    } catch (e) {
+      lastErr = e;
+      if (attempt < tries) await new Promise(r => setTimeout(r, 500 * attempt));
+    }
+  }
+  const cause = lastErr?.cause?.code || lastErr?.cause?.message || lastErr?.message || 'fetch failed';
+  const err = new Error(`网络连接失败（${cause}），请检查网络或代理后重试`);
+  err.cause = lastErr;
+  throw err;
+}
+
 // 探测文件大小与是否带 Content-Encoding。
 // 注意：r2.dev 会对部分文件（如 .moc3）返回 gzip 编码，此时 Range 分片的是压缩后的字节流，
 // 不能直接拼接还原原文件，这类文件必须整文件下载（交给 fetch 自动解压）。
@@ -78,7 +97,7 @@ async function downloadCharacter(id, onProgress = () => {}, outRoot) {
       configDone++;
       return JSON.parse(fs.readFileSync(dest, 'utf8'));
     }
-    const res = await fetch(ROOT + urlPath, { signal: AbortSignal.timeout(120000) });
+    const res = await fetchRetry(ROOT + urlPath, { timeout: 120000, tries: 4 });
     if (!res.ok) {
       if (optional && res.status === 404) return null;
       throw new Error('读取配置失败 ' + urlPath + ' HTTP ' + res.status);
@@ -143,7 +162,7 @@ async function downloadCharacter(id, onProgress = () => {}, outRoot) {
   onProgress({ phase: 'download', done: 0, total: tasks.length, bytes, label: `准备下载 ${pending.length} 个资源（${jobs.length} 个任务）` });
 
   async function downloadWhole(file) {
-    const res = await fetch(ROOT + file.urlPath, { signal: AbortSignal.timeout(180000) });
+    const res = await fetchRetry(ROOT + file.urlPath, { timeout: 180000, tries: 3 });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const buf = Buffer.from(await res.arrayBuffer());
     writeAtomic(file.dest, buf);
@@ -155,7 +174,7 @@ async function downloadCharacter(id, onProgress = () => {}, outRoot) {
     if (f.chunked && f.fallbackDone) return; // 已退化为整文件下载
     const headers = {};
     if (job.range) headers.Range = `bytes=${job.range[0]}-${job.range[1]}`;
-    const res = await fetch(ROOT + job.urlPath, { headers, signal: AbortSignal.timeout(120000) });
+    const res = await fetchRetry(ROOT + job.urlPath, { headers, timeout: 120000, tries: 1 });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const buf = Buffer.from(await res.arrayBuffer());
     if (job.range) {

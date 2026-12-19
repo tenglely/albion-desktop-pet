@@ -177,7 +177,7 @@ function makeAdapter() {
       report({ level: 'play-result', name, started });
       return !!started;
     },
-    finish: () => {},
+    finish: () => { scheduleActionCleanup(); },
     idle: () => {},
     parameter: id => {
       const i = indexes.get(id);
@@ -394,6 +394,98 @@ function bindDockDrag() {
   });
 }
 
+// ---- 拖动类互动（hintGesture 返回 'drag'）触发规划 ----
+// 模型用 offset_x / offset_y 把指针位移映射为参数值：
+//   offsetX = dx / offset_x，offsetY = -dy / offset_y（见 controller.move）
+// 可触发动画的配置类型：
+//   type 1：参数达到 num 附近并保持 time 秒（如阿尔萨斯 TouchIdle1：offset_x=25, num=10, time=0.1）
+//   type 4：横/纵参数分别达到 num[0]/num[1] 附近并保持（如星灯堡 TouchDrag7）
+//   type 2：本质是点击触发（带偏移只是参数跟手），拖拽不会触发 → 应按点击提示/执行
+// 实测（aersasi_2）：「从这里拖动」提示点落在 TouchIdle1 时，要向右拖 187px 才进入触发区间并按住 0.1s，
+// 普通拖拽根本够不到，于是拖动和「执行」（原先固定只拖 70px 且立刻抬起）都像没反应。
+const DRAG_TARGET_PX = 80; // 真实拖拽时把「到目标值所需位移」压缩到约 80px，手感更可控
+function dragPlans(areaId) {
+  const out = [];
+  const now = controller?.time || 0, idle = controller?.state?.idleIndex ?? 0;
+  for (const s of controller?.states || []) {
+    const c = s.config || {}, t = c.action_trigger || {};
+    if (c.draw_able_name !== areaId) continue;
+    if (s.flag || s.cooldown > now) continue;
+    // 与 controller.fire/condition 相同的门槛：react_condition 的姿态限制、action_trigger_active.idle 指定姿态
+    // （hintGesture 在 offset 分支提前 return 'drag'，会跳过这条 idle 限制，导致给出实际点不动的拖动提示）
+    const rc = c.react_condition && typeof c.react_condition === 'object' ? c.react_condition : {};
+    const idleOn = Array.isArray(rc.idle_on) ? rc.idle_on : [], idleOff = Array.isArray(rc.idle_off) ? rc.idle_off : [];
+    if ((idleOn.length && !idleOn.includes(idle)) || idleOff.includes(idle)) continue;
+    const step = (Array.isArray(t.action_list) && t.action_list[s.step - 1]) || t;
+    const activeList = Array.isArray(c.action_trigger_active?.active_list) ? c.action_trigger_active.active_list : [];
+    const active = (activeList[s.step - 1] && typeof activeList[s.step - 1] === 'object') ? activeList[s.step - 1] : (c.action_trigger_active && typeof c.action_trigger_active === 'object' ? c.action_trigger_active : {});
+    if (typeof active.idle === 'number' && active.idle === idle && !active.repeat_flag && !active.repeatFlag) continue;
+    const action = step.action ?? t.action;
+    const num = step.num ?? t.num;
+    const type = t.type;
+    const ox = Number(c.offset_x) || 0, oy = Number(c.offset_y) || 0;
+    if (!ox && !oy) continue;
+    // 只有能真正解析到动作的配置才算可触发；纯参数区（action 为空）拖动不会播动画
+    if (typeof action !== 'string' || !action || !controller.resolve(action)) continue;
+    let dx = 0, dy = 0;
+    const range = Array.isArray(c.range) ? c.range : null;
+    const clamp = v => range ? Math.max(range[0], Math.min(range[1], v)) : v;
+    if (type === 1 && Number.isFinite(num)) {
+      const v = clamp(num);
+      dx = ox ? v * ox : 0;
+      dy = oy ? -v * oy : 0;
+    } else if (type === 4 && Array.isArray(num)) {
+      dx = ox && Number.isFinite(num[0]) ? clamp(num[0]) * ox : 0;
+      dy = oy && Number.isFinite(num[1]) ? -clamp(num[1]) * oy : 0;
+    } else continue;
+    if (Math.abs(dx) < 12 && Math.abs(dy) < 12) continue;
+    out.push({ type, action, dx, dy, hold: Math.max(0.12, Number(step.time ?? t.time) || 0) + 0.3 });
+  }
+  return out;
+}
+function hasClickTrigger(areaId) {
+  const now = controller?.time || 0, idle = controller?.state?.idleIndex ?? 0;
+  for (const s of controller?.states || []) {
+    const c = s.config || {}, t = c.action_trigger || {};
+    if (c.draw_able_name !== areaId) continue;
+    if (s.flag || s.cooldown > now) continue;
+    if (![2, 6, 9, 11, 15].includes(t.type)) continue;
+    const rc = c.react_condition && typeof c.react_condition === 'object' ? c.react_condition : {};
+    const idleOn = Array.isArray(rc.idle_on) ? rc.idle_on : [], idleOff = Array.isArray(rc.idle_off) ? rc.idle_off : [];
+    if ((idleOn.length && !idleOn.includes(idle)) || idleOff.includes(idle)) continue;
+    const activeList = Array.isArray(c.action_trigger_active?.active_list) ? c.action_trigger_active.active_list : [];
+    const active = (activeList[s.step - 1] && typeof activeList[s.step - 1] === 'object') ? activeList[s.step - 1] : (c.action_trigger_active && typeof c.action_trigger_active === 'object' ? c.action_trigger_active : {});
+    if (typeof active.idle === 'number' && active.idle === idle && !active.repeat_flag && !active.repeatFlag) continue;
+    const action = t.action ?? t.action_list?.[s.step - 1]?.action;
+    if (typeof action !== 'string' || !action || !controller.resolve(action)) continue;
+    return true;
+  }
+  return false;
+}
+// 拖拽位移放大倍率：把到目标值的位移压缩到 DRAG_TARGET_PX 左右（只放大不缩小，倍率封顶 6）
+function dragAmplify(areaIds) {
+  let sx = 1, sy = 1;
+  for (const id of areaIds || []) for (const p of dragPlans(id)) {
+    const k = Math.min(6, Math.max(1, Math.max(Math.abs(p.dx), Math.abs(p.dy)) / DRAG_TARGET_PX));
+    if (p.dx) sx = Math.max(sx, k);
+    if (p.dy) sy = Math.max(sy, k);
+  }
+  return { sx, sy };
+}
+function dragHintLabel(plan) {
+  const h = Math.abs(plan.dx) >= Math.abs(plan.dy) * 0.5 && plan.dx ? (plan.dx > 0 ? '向右' : '向左') : '';
+  const v = Math.abs(plan.dy) >= Math.abs(plan.dx) * 0.5 && plan.dy ? (plan.dy > 0 ? '下' : '上') : '';
+  const dir = h && v ? `${h}${v}方` : (h || `向${v}`);
+  return `按住${dir}拖动`;
+}
+function hintLabelFor(point) {
+  if (point.gesture === 'drag') {
+    const p = dragPlans(point.id)[0];
+    if (p) return dragHintLabel(p);
+  }
+  return HINT_LABELS[point.gesture] || '点这里';
+}
+
 function findHintPoint(area, gestures, art) {
   const vs = area.vertices;
   if (!vs.length) return null;
@@ -409,24 +501,42 @@ function findHintPoint(area, gestures, art) {
   }
   if (right < left || bottom < top) return null;
   const gesture = gestures.get(area.id);
-  const candidate = (x, y) => {
+  // 拖拽型提示点需要留出足够的拖动空间：按放大后的目标位移检查终点仍在画布内，否则换个采样点
+  let needX = 0, needY = 0;
+  if (gesture === 'drag') {
+    const plan = dragPlans(area.id)[0];
+    if (plan) {
+      const amp = dragAmplify([area.id]);
+      needX = plan.dx / amp.sx;
+      needY = plan.dy / amp.sy;
+    }
+  }
+  const candidate = (x, y, enforceRoom) => {
     const hits = makeAdapter().hits(x, y);
     if (!hits.length) return null;
     // 同手势的最上层命中必须是该区域，否则视为被遮挡
     if (hits.find(id => gestures.get(id) === gesture) !== area.id) return null;
+    if (enforceRoom && gesture === 'drag' && (needX || needY)) {
+      const ex = x + needX, ey = y + needY;
+      if (ex < 2 || ex > w - 2 || ey < 2 || ey > h - 2) return null;
+    }
     return { id: area.id, x, y, gesture };
   };
-  for (const u of HINT_SAMPLES) for (const v of HINT_SAMPLES) {
-    const point = candidate(left + (right - left) * u, top + (bottom - top) * v);
-    if (point) return point;
-  }
-  const stride = Math.max(1, Math.ceil(vs.length / 24));
-  for (let i = 0; i < vs.length; i += stride) {
-    const a = vs[i], b = vs[(i + 1) % vs.length];
-    const point = candidate((a[0] + b[0]) / 2, (a[1] + b[1]) / 2);
-    if (point) return point;
-  }
-  return null;
+  const scan = enforceRoom => {
+    for (const u of HINT_SAMPLES) for (const v of HINT_SAMPLES) {
+      const point = candidate(left + (right - left) * u, top + (bottom - top) * v, enforceRoom);
+      if (point) return point;
+    }
+    const stride = Math.max(1, Math.ceil(vs.length / 24));
+    for (let i = 0; i < vs.length; i += stride) {
+      const a = vs[i], b = vs[(i + 1) % vs.length];
+      const point = candidate((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, enforceRoom);
+      if (point) return point;
+    }
+    return null;
+  };
+  // 优先选拖动终点落在画布内的点；找不到再退回不限空间的采样点（拖出窗口时由指针捕获接续）
+  return scan(true) || (gesture === 'drag' ? scan(false) : null);
 }
 
 function hintSig() {
@@ -495,8 +605,13 @@ function updateHint() {
   // 导致某些姿态下候选被裁到 0 而卡住。
   const gestures = new Map();
   for (const area of source) {
-    const g = controller.hintGesture(area.id);
-    if (g) gestures.set(area.id, g);
+    let g = controller.hintGesture(area.id);
+    if (!g) continue;
+    // 带偏移的拖拽配置若没有可触发的拖拽动作：实为点击型（type 2 等）就按点击提示，纯参数区则不给提示
+    if (g === 'drag' && !dragPlans(area.id).length) {
+      if (hasClickTrigger(area.id)) g = 'tap'; else continue;
+    }
+    gestures.set(area.id, g);
   }
   const candidates = [];
   const art = artBounds();
@@ -551,7 +666,7 @@ function updateHint() {
   hintVisits.set(point.id, (hintVisits.get(point.id) || 0) + 1);
   hintMarker.hidden = false;
   hintNav.hidden = false; // 正常提示路径也要确保导航栏可见
-  hintText.textContent = HINT_LABELS[point.gesture] || '点这里';
+  hintText.textContent = hintLabelFor(point);
   hintMarker.style.left = point.x + 'px';
   hintMarker.style.top = point.y + 'px';
   hintCount.textContent = `可互动 ${pick + 1} / ${candidates.length}`;
@@ -592,27 +707,30 @@ function executeHint() {
     };
     setTimeout(pollHold, 600);
   } else if (gesture === 'drag') {
-    // 拖动：分步 move 划出轨迹（向右下 70×26px），结束不判为点击
+    // 拖动：按模型配置推导到目标值所需的位移（offset_x/offset_y 换算），分步划到位后保持按住，
+    // 让 type 1/4 的 dwell 计时达到 time 阈值再抬起。原先固定只拖 70px 且 90ms 后就抬手，
+    // 既到不了触发阈值（如 TouchIdle1 需 187px）也不满足按住时间，所以点「执行」毫无反应。
+    const plan = dragPlans(point.id)[0];
+    const dx = plan ? plan.dx : 70, dy = plan ? plan.dy : 26;
+    const holdMs = Math.round((plan ? plan.hold : 0.45) * 1000);
+    const steps = 8, stepMs = 35, settleMs = 120; // 到位后先等参数平滑到目标值
     controller.start(hits, point.x, point.y, world);
-    const steps = 6, dx = 70, dy = 26;
     let i = 0;
     const step = () => {
       i++;
       const t = i / steps;
       controller.move(point.x + dx * t, point.y + dy * t, world);
-      if (i < steps) setTimeout(step, 55);
-      else setTimeout(() => {
-        controller.end(point.x + dx, point.y + dy, false, hits, 1);
-        executing = false;
-      }, 90);
+      if (i < steps) { setTimeout(step, stepMs); return; }
+      setTimeout(() => {
+        controller.move(point.x + dx, point.y + dy, world);
+        setTimeout(() => {
+          controller.end(point.x + dx, point.y + dy, false, hits, (steps * stepMs + settleMs + holdMs) / 1000);
+          executing = false;
+          if (!plan) showHint('已模拟拖动 · 该区域为参数区，无动画反馈');
+        }, settleMs + holdMs);
+      }, stepMs);
     };
-    setTimeout(step, 55);
-    // 拖动结束 1.2s 后若没有任何动作播放，说明是纯参数区，明确告知
-    setTimeout(() => {
-      if (!executing && !controller.state.busy && hint.textContent.includes('已执行')) {
-        showHint('已模拟拖动 · 该区域为参数区，无动画反馈');
-      }
-    }, 1200 + steps * 55 + 90);
+    setTimeout(step, stepMs);
   } else {
     // 点一下：按下后立即抬起（elapsed<0.5 且位移<12 判定为 click）
     controller.start(hits, point.x, point.y, world);
@@ -939,9 +1057,10 @@ async function ensureLoginOverlayFilter() {
   }
 }
 
-// 把模型参数恢复为默认值：login 等表演动作会改写大量参数（翅膀/特效层的位置、角度等），
-// 而 idle 动画不含这些参数曲线，播完后会残留，表现为新图层一直挡在角色前面。
-function resetModelParameters() {
+// 把模型参数恢复为默认值：login / touch_drag 等表演动作会改写大量参数（翅膀/特效层的位置、
+// 暗幕透明度等），而 idle 不含这些参数曲线，播完后会残留，表现为新图层一直挡在角色前面。
+// quiet=true 时静默恢复（每次动作结束的例行清理，不刷日志）。
+function resetModelParameters(quiet = false) {
   try {
     const core = internal?.coreModel;
     const params = core?.getModel?.()?.parameters;
@@ -957,10 +1076,27 @@ function resetModelParameters() {
         reset++;
       } catch { params.values[i] = v; }
     }
-    report({ level: 'params-reset', n: reset });
+    if (!quiet) report({ level: 'params-reset', n: reset });
   } catch (e) {
-    report({ level: 'params-reset-error', msg: String(e?.message || e) });
+    if (!quiet) report({ level: 'params-reset-error', msg: String(e?.message || e) });
   }
+}
+
+// 动作结束回 idle 后，把动作曲线残留的参数恢复默认值。
+// 典型问题：aersasi_2「盛夏的圣迹」的 touch_drag2~5 会把纯黑半透明暗幕 ArtMesh4 的参数拉满，
+// 但 idle 动作不含该参数曲线，播完后暗幕常驻，叠加 fit 误缩就变成满屏大黑边。
+let actionCleanupTimers = [];
+function clearActionCleanup() {
+  for (const t of actionCleanupTimers) clearTimeout(t);
+  actionCleanupTimers = [];
+}
+function scheduleActionCleanup() {
+  clearActionCleanup();
+  // 分批恢复：尾帧淡出期间动作库可能还在回写参数，每次都要确认已处于 idle 且没有新动作
+  actionCleanupTimers = [0, 350, 800, 1500].map(ms => setTimeout(() => {
+    if (!controller || controller.state.busy || controller.state.action !== 'idle') return;
+    resetModelParameters(true);
+  }, ms));
 }
 
 // 重置互动：清空全部区域状态/冷却/访问次数，回到最初可互动状态，并播放 login 动画
@@ -1014,7 +1150,7 @@ function bindHintUI() {
     hintVisits.set(point.id, (hintVisits.get(point.id) || 0) + 1);
     hintAdvance = false;
     hintMarker.hidden = false;
-    hintText.textContent = HINT_LABELS[point.gesture] || '点这里';
+    hintText.textContent = hintLabelFor(point);
     hintMarker.style.left = point.x + 'px';
     hintMarker.style.top = point.y + 'px';
     hintCount.textContent = `可互动 ${next + 1} / ${hintCandidates.length}`;
@@ -1150,6 +1286,15 @@ function startWindowMove(view, e) {
 function bindInteraction() {
   const view = app.view;
   let pointer = null;
+  // 拖动型互动加速：把 offset 很大的拖拽配置压缩到约 DRAG_TARGET_PX 的指针位移，普通拖拽也能触发；
+  // 位移 < 6px 时保持原始坐标，避免影响点击/热区判定。
+  // (ox, oy) 是真实按下位置，(sx, sy) 是交给 controller 的起始坐标（按在提示标记上时会吸附到提示点）。
+  const dragPoint = (ptr, p) => {
+    const dx = p.x - ptr.ox, dy = p.y - ptr.oy;
+    if (!ptr.amp || (ptr.amp.sx === 1 && ptr.amp.sy === 1) || Math.hypot(dx, dy) < 6) return { x: ptr.sx + dx, y: ptr.sy + dy };
+    const { sx, sy } = ptr.amp;
+    return { x: ptr.sx + dx * sx, y: ptr.sy + dy * sy };
+  };
   view.addEventListener('pointerdown', e => {
     // Ctrl+左键 / 右键：移动窗口，不触发互动
     if ((e.ctrlKey && e.button === 0) || e.button === 2) {
@@ -1160,9 +1305,26 @@ function bindInteraction() {
     if (!controller || e.button !== 0) return;
     e.preventDefault();
     view.setPointerCapture(e.pointerId);
-    const p = localPoint(e);
-    const hits = makeAdapter().hits(p.x, p.y);
-    pointer = { id: e.pointerId, x: p.x, y: p.y, sx: p.x, sy: p.y, moved: false, hits, playSeqAt: playSeq };
+    let p = localPoint(e);
+    let hits = makeAdapter().hits(p.x, p.y);
+    // 「从这里拖动」提示的圆点/文字不是真实热区：按在提示标记范围内时以提示点起手，
+    // 否则用户按在标记上拖动会因为落点偏离热区（如阿尔萨斯 TouchIdle1 只在点附近）而毫无反应。
+    const hp = hintCandidates.find(c => c.id === hintAreaId);
+    if (hp && hp.gesture === 'drag') {
+      const mr = hintMarker.getBoundingClientRect();
+      if (e.clientX >= mr.left && e.clientX <= mr.right && e.clientY >= mr.top && e.clientY <= mr.bottom) {
+        const ph = makeAdapter().hits(hp.x, hp.y);
+        if (ph.length) {
+          const raw = { x: p.x, y: p.y };
+          p = { x: hp.x, y: hp.y };
+          hits = ph;
+          pointer = { id: e.pointerId, ox: raw.x, oy: raw.y, sx: p.x, sy: p.y, moved: false, hits, playSeqAt: playSeq, amp: dragAmplify(hits) };
+          controller.start(hits, p.x, p.y, { x: look.x, y: look.y });
+          return;
+        }
+      }
+    }
+    pointer = { id: e.pointerId, ox: p.x, oy: p.y, sx: p.x, sy: p.y, moved: false, hits, playSeqAt: playSeq, amp: dragAmplify(hits) };
     controller.start(hits, p.x, p.y, { x: look.x, y: look.y });
   });
   view.addEventListener('pointermove', e => {
@@ -1171,15 +1333,17 @@ function bindInteraction() {
     look.x = Math.max(-1, Math.min(1, (p.x / Math.max(1, view.clientWidth) - 0.5) * 2));
     look.y = Math.max(-1, Math.min(1, (p.y / Math.max(1, view.clientHeight) - 0.5) * 2));
     if (pointer && e.pointerId === pointer.id) {
-      if (Math.hypot(p.x - pointer.sx, p.y - pointer.sy) > 12) pointer.moved = true;
-      controller.move(p.x, p.y, { x: look.x, y: look.y });
+      const mp = dragPoint(pointer, p);
+      if (Math.hypot(mp.x - pointer.sx, mp.y - pointer.sy) > 12) pointer.moved = true;
+      controller.move(mp.x, mp.y, { x: look.x, y: look.y });
     }
   });
   const release = e => {
     if (!pointer || e.pointerId !== pointer.id) return;
     const p = localPoint(e);
     const p0 = pointer;
-    const consumed = controller.end(p.x, p.y, false, p0.hits);
+    const mp = dragPoint(p0, p);
+    const consumed = controller.end(mp.x, mp.y, false, p0.hits);
     pointer = null;
     // 点击（非拖动）但没有触发任何动作（未调用 adapter.play）→ 随机播放一条语音
     // 注：不能只看 consumed —— 参数区/长按区的释放分支也会 consumed=true 但并无动作播放。
@@ -1225,6 +1389,21 @@ function bindDragbar() {
 // 因此先按 naturalW 给出基准缩放，再按「实际可见美术包围盒」二次校正：内容溢出画布时按包围盒重算
 // 缩放并把画面中心对齐画布中心；普通立绘模型 artBounds 本就贴合画布，不会触发二次校正。
 const FIT_MARGIN = 12; // 画布四周留白（CSS px），避免边缘贴边裁切
+// 场景校正基准（模型坐标）：首次 fit（加载完成后的初始待机姿态）采样一次 artBounds 并缓存，
+// 后续窗口缩放/切分辨率复用同一基准。否则某次 resize 恰好落在动作特效帧上（如拖拽动作把
+// 黑幕拉出 7 倍包围盒）会把整个模型永久误缩成针尖。
+let fitBoxModel = null; // { w, h, dx, dy }：模型单位尺寸；dx/dy 为美术中心相对 live 锚点的模型坐标偏移
+function computeFitBox(baseScale) {
+  const art = artBounds();
+  if (!art || !Number.isFinite(art.minX)) return null;
+  const cx = (art.minX + art.maxX) / 2, cy = (art.minY + art.maxY) / 2;
+  return {
+    w: (art.maxX - art.minX) / baseScale,
+    h: (art.maxY - art.minY) / baseScale,
+    dx: (cx - app.screen.width / 2) / baseScale,
+    dy: (cy - app.screen.height / 2) / baseScale,
+  };
+}
 function fit() {
   if (!live || !app || !naturalW) return;
   // 画布只占模型区（窗口顶部），底部独立区域放台词与提示栏，避免遮挡模型
@@ -1246,26 +1425,19 @@ function fit() {
   // 普通立绘因基准 1.02 系数 artBounds 约为画布 1.2 倍，属正常留白范围，不应被缩小。
   // 场景型模型（如 buleisite_3）实测约为画布 2 倍，需按包围盒重算缩放并居中。
   try {
-    const art = artBounds();
-    if (art && Number.isFinite(art.minX)) {
-      const artW = art.maxX - art.minX, artH = art.maxY - art.minY;
-      const overflowRatio = Math.max(artW / cw, artH / ch);
+    if (!fitBoxModel) fitBoxModel = computeFitBox(baseScale);
+    const box = fitBoxModel;
+    if (box && box.w > 0 && box.h > 0) {
+      const overflowRatio = Math.max((box.w * baseScale) / cw, (box.h * baseScale) / ch);
       if (overflowRatio > 1.5) {
-        // artBounds 基于当前 baseScale，先归一化到模型坐标下的原始美术尺寸
-        const modelArtW = artW / baseScale, modelArtH = artH / baseScale;
         const limitW = cw - FIT_MARGIN * 2, limitH = ch - FIT_MARGIN * 2;
-        const fitScale = Math.min(limitW / modelArtW, limitH / modelArtH);
+        const fitScale = Math.min(limitW / box.w, limitH / box.h);
         if (Number.isFinite(fitScale) && fitScale > 0) {
           live.scale.set(fitScale);
+          // 居中：美术中心相对锚点的偏移按新缩放换算
+          live.x = cw / 2 - box.dx * fitScale;
+          live.y = ch / 2 - box.dy * fitScale;
           live.updateTransform();
-          // 重新取包围盒：把可见画面中心平移对齐画布中心（live.x/y 此时仍是旧值）
-          const art2 = artBounds();
-          if (art2 && Number.isFinite(art2.minX)) {
-            const cx = (art2.minX + art2.maxX) / 2, cy = (art2.minY + art2.maxY) / 2;
-            live.x += cw / 2 - cx;
-            live.y += ch / 2 - cy;
-            live.updateTransform();
-          }
           report({ level: 'fit-scene', model: MODEL_ID, ratio: overflowRatio.toFixed(2), scale: fitScale.toFixed(4) });
         }
       }
@@ -1329,6 +1501,8 @@ async function loadModel(id) {
     rewriteModelPaths(model3);
     modelTextures = (model3.FileReferences?.Textures || []).slice();
     loginBlackCache = null; // 换模型后重新检测黑底图层
+    fitBoxModel = null; // 换模型后按新模型初始姿态重新采样场景适配基准
+    clearActionCleanup();
     loginActive = false;
     loginHideDrawables = new Set();
     backdropHideDrawables = new Set(); // 换模型后重新识别纯色背景填充板

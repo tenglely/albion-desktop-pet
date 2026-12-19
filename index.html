@@ -43,8 +43,9 @@
   }
   #toolbar button[aria-pressed="false"] { opacity:.5; }
 
-  /* 互动提示标记：圆形脉冲点 + 手势标签（不拦截鼠标） */
-  #hint-marker { position:absolute; z-index:30; pointer-events:none; display:flex; align-items:center; gap:6px; }
+  /* 互动提示标记：圆形脉冲点 + 手势标签（不拦截鼠标）
+     圆点中心与热区提示点严格对齐（left/top 即提示点坐标）；点击/拖动由渲染层按提示点起手 */
+  #hint-marker { position:absolute; z-index:30; pointer-events:none; display:flex; align-items:center; gap:6px; transform:translate(-7px, -50%); }
   #hint-marker .dot {
     width:14px; height:14px; border-radius:50%; flex:none;
     background:rgba(255,220,120,.95); box-shadow:0 0 0 3px rgba(255,220,120,.3);

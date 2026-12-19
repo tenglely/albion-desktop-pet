@@ -8,7 +8,8 @@ const searchEl = document.getElementById('search');
 const hintline = document.getElementById('hintline');
 const tabs = { add: document.getElementById('tab-add'), switch: document.getElementById('tab-switch') };
 
-const THUMB = 'https://talors1225.github.io/arthub-viewer-web/thumbs/azurlane/';
+// 缩略图走本地服务：命中磁盘缓存直接返回，未命中（新角色）才实时拉取并缓存
+const THUMB = '/thumb/';
 const params = new URLSearchParams(location.search);
 let mode = params.get('mode') === 'switch' ? 'switch' : 'add';
 let all = [], installed = new Set(), current = '';
