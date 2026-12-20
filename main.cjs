@@ -1,5 +1,5 @@
 // Electron 主进程：透明无边框置顶桌宠 + 托盘 + 本地静态服务。
-const { app, BrowserWindow, Tray, Menu, ipcMain, screen } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, screen, dialog } = require('electron');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -9,12 +9,17 @@ const ROOT = __dirname;
 // 可写数据目录（正式版 app.asar 只读，下载的角色与配置必须写到这里）
 const DATA = app.getPath('userData');
 // 角色资源统一目录：开发实例与打包安装版共用同一份，避免安装版把上千个模型文件堆到 C 盘 userData。
-// 可用环境变量 PET_ASSETS_DIR 覆盖；默认落到本机项目目录 downloaded-assets（D 盘）。
-// 仅当该目录不存在（换机器/干净安装）才回退到原位置：安装版 userData/assets，开发版项目 downloaded-assets。
+// 优先级：环境变量 PET_ASSETS_DIR > settings.json 的 assetsDir（托盘"资源目录…"可改）> 默认项目目录。
+// 目录不存在时回退原位置：安装版 userData/assets，开发版项目 downloaded-assets。
 // 注意：path.resolve 会规范成反斜杠，safe 校验用 startsWith(ASSETS_DIR + path.sep) 才能匹配到 path.join 生成的反斜杠路径。
-const SHARED_ASSETS = path.resolve(process.env.PET_ASSETS_DIR || 'D:/document/live2d/albion-desktop-pet/downloaded-assets');
-const FALLBACK_ASSETS = app.isPackaged ? path.join(DATA, 'assets') : path.join(ROOT, 'downloaded-assets');
-const ASSETS_DIR = fs.existsSync(SHARED_ASSETS) ? SHARED_ASSETS : FALLBACK_ASSETS;
+const DEFAULT_ASSETS = 'D:/document/live2d/albion-desktop-pet/downloaded-assets';
+function resolveAssetsDir() {
+  const fromSettings = loadSettings().assetsDir;
+  const cand = path.resolve(process.env.PET_ASSETS_DIR || (typeof fromSettings === 'string' && fromSettings) || DEFAULT_ASSETS);
+  if (fs.existsSync(cand)) return cand;
+  return app.isPackaged ? path.join(DATA, 'assets') : path.join(ROOT, 'downloaded-assets');
+}
+const ASSETS_DIR = resolveAssetsDir();
 const CATALOG_DIRS = [
   path.join(ASSETS_DIR, 'azurlane-interaction', 'catalog'),
   path.join(ROOT, 'assets', 'azurlane-interaction', 'catalog'),
@@ -36,7 +41,34 @@ const DOCK_H = 92; // 底部独立控制区高度（台词/互动提示栏），
 // 角色管理页每次打开会请求上百张缩略图，之前每次都直接回源（GitHub Pages）实时加载。
 // 改为：优先读 userData/thumb-cache 下缓存；未命中（例如新拉取的角色）才实时拉取并落盘。
 const THUMB_DIR = path.join(DATA, 'thumb-cache');
+// 新角色缩略图不在旧目录 thumbs/azurlane/<id>.webp（如 moluotuofu_2 在 thumbs/updates/20261127-portraits/...），
+// 以站点 thumbs/index.json 的 items 映射（azurlane:<id> → 相对路径）为准；index 不可用时回退旧路径拼接。
+const THUMB_INDEX_URLS = [
+  'https://talors1225.github.io/arthub-viewer-web/thumbs/index.json',
+  'https://arthub.skin/thumbs/index.json',
+];
 const THUMB_URL = 'https://talors1225.github.io/arthub-viewer-web/thumbs/azurlane/';
+const THUMB_INDEX_TTL = 60 * 60 * 1000; // 索引缓存 1 小时（约 330KB，不必每次请求都拉）
+let thumbIndexPromise = null, thumbIndexAt = 0;
+function loadThumbIndex() {
+  if (thumbIndexPromise && Date.now() - thumbIndexAt < THUMB_INDEX_TTL) return thumbIndexPromise;
+  thumbIndexAt = Date.now();
+  thumbIndexPromise = (async () => {
+    for (const src of THUMB_INDEX_URLS) {
+      try {
+        const r = await fetch(src, { signal: AbortSignal.timeout(15000) });
+        if (!r.ok) continue;
+        const j = await r.json();
+        if (j?.items && Object.keys(j.items).length) {
+          return { base: src.replace(/index\.json.*$/, ''), items: j.items };
+        }
+      } catch {}
+    }
+    thumbIndexPromise = null; // 全部失败不缓存，下一次请求重试
+    return null;
+  })();
+  return thumbIndexPromise;
+}
 const thumbMiss = new Set(); // 本会话内确认 404 的缩略图，避免反复回源
 const saved = loadSettings();
 const bootModels = installedModels(CATALOG_DIRS);
@@ -72,7 +104,7 @@ const MIME = {
   '.css': 'text/css; charset=utf-8',
 };
 // 缩略图：命中本地缓存直接回；未命中才实时拉取，成功后写入缓存供后续复用
-function serveThumb(req, res) {
+async function serveThumb(req, res) {
   const m = /^\/thumb\/([a-z0-9_]+)\.webp$/i.exec(req.url.split('?')[0]);
   if (!m) { res.writeHead(400, { 'Content-Type': 'text/plain' }); return res.end('bad thumb'); }
   const id = m[1];
@@ -92,7 +124,14 @@ function serveThumb(req, res) {
     }
   } catch {}
   if (thumbMiss.has(id)) { res.writeHead(404); return res.end(); }
-  fetch(THUMB_URL + id + '.webp', { signal: AbortSignal.timeout(15000) })
+  // 缩略图真实地址以 thumbs/index.json 映射为准（新版放在 updates/... 子目录），失败回退旧路径
+  const idx = await loadThumbIndex();
+  let url = THUMB_URL + id + '.webp';
+  if (idx) {
+    const p = idx.items['azurlane:' + id];
+    if (p) url = idx.base + String(p).replace(/^\/+/, '');
+  }
+  fetch(url, { signal: AbortSignal.timeout(15000) })
     .then(async r => {
       if (!r.ok) {
         if (r.status === 404) thumbMiss.add(id);
@@ -236,6 +275,35 @@ function openManager(mode) {
   managerWin.loadURL(`http://127.0.0.1:${state.port || PORT}/manager.html?mode=${encodeURIComponent(mode)}`);
 }
 
+// 选择资源下载目录：写入 settings.json 后重启应用生效（CATALOG_DIRS/静态服务在启动时确定）
+async function pickAssetsDir() {
+  const r = await dialog.showOpenDialog({
+    title: '选择角色资源下载目录',
+    defaultPath: ASSETS_DIR,
+    properties: ['openDirectory', 'createDirectory'],
+    buttonLabel: '使用此目录',
+  });
+  if (r.canceled || !r.filePaths.length) return;
+  const dir = path.resolve(r.filePaths[0]);
+  if (dir === ASSETS_DIR) return;
+  // 空目录/不含角色的目录也允许（作为新的下载位置），但要明确告知后果
+  const hasChars = fs.existsSync(path.join(dir, 'azurlane-interaction', 'catalog')) &&
+    installedModels([path.join(dir, 'azurlane-interaction', 'catalog')]).length > 0;
+  if (!hasChars) {
+    const c = await dialog.showMessageBox({
+      type: 'question',
+      buttons: ['取消', '仍使用此目录'],
+      defaultId: 0, cancelId: 0,
+      message: '该目录下没有已下载的角色资源',
+      detail: '切换后角色列表将为空，需要重新下载角色。确定要使用该目录吗？\n' + dir,
+    });
+    if (c.response !== 1) return;
+  }
+  saveSettings({ ...loadSettings(), assetsDir: dir });
+  app.relaunch();
+  app.exit(0);
+}
+
 function buildTray() {
   if (!tray) return;
   tray.setContextMenu(Menu.buildFromTemplate([
@@ -258,6 +326,10 @@ function buildTray() {
       } },
     { label: '窗口置顶', type: 'checkbox', checked: state.onTop,
       click: item => { state.onTop = item.checked; if (winAlive()) win.setAlwaysOnTop(item.checked, 'screen-saver'); buildTray(); } },
+    { type: 'separator' },
+    // 资源下载位置：显示当前目录，点击可选择新目录（选择后重启生效）
+    { label: '资源目录：' + ASSETS_DIR, enabled: false },
+    { label: '修改资源下载位置…', click: () => pickAssetsDir() },
     { type: 'separator' },
     { label: '缩放：Ctrl + 滚轮（200 ~ 1000 任意大小）', enabled: false },
     { label: '拖动：Ctrl+左键 / 右键拖动，或拖顶部横条', enabled: false },
