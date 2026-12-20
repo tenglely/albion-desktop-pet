@@ -75,10 +75,23 @@ async function getJson(url) {
   return res.json();
 }
 
-function rewriteModelPaths(settings) {
-  // 把 /azurlane-interaction/... 重写为 /assets/azurlane-interaction/...
+function rewriteModelPaths(settings, modelPath) {
+  // 把模型引用统一成本地可请求路径：
+  // - 绝对 /azurlane-interaction/...（旧角色）→ /assets/azurlane-interaction/...
+  // - 相对 model3 的引用（新角色贴图/动作）按 model3 所在目录补全
+  // - 绝对 http(s) URL 取 pathname 再映射到本地 /assets（新角色语音等）
   const f = settings.FileReferences;
-  const fix = p => (typeof p === 'string' && p.startsWith('/azurlane-interaction/')) ? '/assets' + p : p;
+  const dir = (modelPath || '').replace(/[^/]+$/, '');
+  const fix = p => {
+    if (typeof p !== 'string' || !p) return p;
+    if (p.startsWith('/azurlane-interaction/')) return '/assets' + p;
+    if (/^https?:\/\//i.test(p)) {
+      try { const q = new URL(p).pathname; if (q.startsWith('/azurlane-interaction/')) return '/assets' + q; } catch {}
+      return p;
+    }
+    if (p.startsWith('/')) return p;
+    try { return new URL(p, location.origin + dir).pathname; } catch { return p; }
+  };
   if (f) {
     f.Moc = fix(f.Moc);
     f.Physics = fix(f.Physics);
@@ -87,6 +100,15 @@ function rewriteModelPaths(settings) {
     for (const group of Object.values(f.Motions || {})) for (const c of group) c.File = fix(c.File);
   }
   return settings;
+}
+
+// 语音 URL 统一成本地 /assets/... 路径（新角色语音数据里是绝对 https 地址）
+function localVoiceUrl(u) {
+  if (typeof u !== 'string' || !u) return '';
+  if (/^https?:\/\//i.test(u)) {
+    try { const p = new URL(u).pathname; if (p.startsWith('/azurlane-interaction/')) return '/assets' + p; } catch {}
+  }
+  return '/assets' + u;
 }
 
 // 同一条语音可能在一帧内被多个事件同时请求；复用在途 Promise，避免重复 fetch/叠播。
@@ -111,7 +133,7 @@ function stopVoice() {
 
 async function playClip(clip) {
   if (!clip?.url) return;
-  const localUrl = '/assets' + clip.url;
+  const localUrl = localVoiceUrl(clip.url);
   try {
     if (!audioCtx || audioCtx.state === 'suspended') {
       audioCtx ||= new (window.AudioContext || window.webkitAudioContext)();
@@ -1536,9 +1558,8 @@ async function loadModel(id) {
     }
   } catch {}
   try {
-    const [cat, model3, audioCfg] = await Promise.all([
+    const [cat, audioCfg] = await Promise.all([
       getJson(`${BASE}/catalog/${id}.json`),
-      getJson(`${BASE}/models/${id}/${id}.model3.json`),
       // 语音权威数据在 model-audio/<id>.json：部分角色 catalog.voice 是空的
       // （如星灯堡/吾妻/新农等 18 个已下载角色），只读 catalog 会导致全部互动静音。
       getJson(`${BASE}/model-audio/${id}.json`).catch(() => null),
@@ -1548,9 +1569,15 @@ async function loadModel(id) {
       cat.voice = audioCfg.voice;
       cat.voiceBank = audioCfg.voiceBank || cat.voiceBank;
     }
+    // 模型入口以 catalog.modelUrl 为准（新角色在 assets/live2d/<id>/），回退旧约定 models/<id>/
+    const model3Local = (typeof cat.modelUrl === 'string' && cat.modelUrl.startsWith('/azurlane-interaction/'))
+      ? '/assets' + cat.modelUrl
+      : `${BASE}/models/${id}/${id}.model3.json`;
+    const model3 = await getJson(model3Local);
+    if (token !== loadToken) return;
     catalog = cat;
     report({ level: 'step', msg: 'config loaded', model: id, voiceClips: cat.voice?.activeClips?.length || 0 });
-    rewriteModelPaths(model3);
+    rewriteModelPaths(model3, model3Local);
     modelTextures = (model3.FileReferences?.Textures || []).slice();
     loginBlackCache = null; // 换模型后重新检测黑底图层
     fitBoxModel = null; // 换模型后按新模型初始姿态重新采样场景适配基准
@@ -1572,7 +1599,7 @@ async function loadModel(id) {
     pendingDecodes.clear();
 
     // Cubism4ModelSettings 要求 settings.url 为字符串，用于解析 FileReferences 相对路径。
-    model3.url = `${location.origin}${BASE}/models/${id}/${id}.model3.json`;
+    model3.url = `${location.origin}${model3Local}`;
     const settings = new PIXI.live2d.Cubism4ModelSettings(model3);
     settings.resolveURL = f => f; // 路径已是完整本地路径
     const next = await PIXI.live2d.Live2DModel.from(settings, {

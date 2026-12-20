@@ -6,6 +6,65 @@ const path = require('path');
 const ROOT = 'https://pub-2fce895fa94641b3af8247bf22456ca2.r2.dev';
 const A = '/azurlane-interaction';
 
+// ArtHub 查看器把新角色资源放在 R2 的 updates/... 新目录（旧路径会 404），
+// 站点通过 arthub-cos-config.js 的 assetOverrides 做路径重定向；下载器复用同一份映射。
+// 同时兼容配置里的绝对资源地址：新角色语音是 https 绝对 URL（指向 updates/...）。
+const OVERRIDE_CONFIG_URLS = [
+  'https://talors1225.github.io/arthub-viewer-web/arthub-cos-config.js',
+  'https://arthub.skin/arthub-cos-config.js',
+];
+let overridePromise = null;
+function loadAssetOverrides() {
+  if (overridePromise) return overridePromise;
+  overridePromise = (async () => {
+    // GitHub Pages / arthub.skin 也会偶发抖动：多轮重试，避免一两次失败就退化成空映射。
+    for (let round = 1; round <= 3; round++) {
+      for (const url of OVERRIDE_CONFIG_URLS) {
+        try {
+          const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+          if (!res.ok) continue;
+          const text = await res.text();
+          const a = text.indexOf('{'), b = text.lastIndexOf('}');
+          if (a < 0 || b <= a) continue;
+          const cfg = JSON.parse(text.slice(a, b + 1));
+          const entries = Object.entries(cfg?.assetOverrides || {});
+          if (entries.length) return entries;
+        } catch {}
+      }
+      if (round < 3) await new Promise(r => setTimeout(r, 1000 * round));
+    }
+    // 全部失败时不缓存空结果，下一次下载重新尝试；否则该进程内所有依赖重定向的新角色都会按旧路径 404。
+    overridePromise = null;
+    return [];
+  })();
+  return overridePromise;
+}
+
+// 资源引用 → /azurlane-interaction/... 路径：
+// 绝对地址取 pathname；相对路径（model3 的贴图/动作引用）按所在目录补全；范围外返回 null。
+function toAssetPath(ref, baseDir) {
+  if (typeof ref !== 'string' || !ref) return null;
+  let p;
+  if (/^https?:\/\//i.test(ref)) {
+    try { p = new URL(ref).pathname; } catch { return null; }
+  } else if (ref.startsWith('/')) {
+    p = ref;
+  } else {
+    try { p = new URL(ref, 'https://x.invalid' + (baseDir || '/')).pathname; } catch { return null; }
+  }
+  return p.startsWith(A + '/') ? p : null;
+}
+
+// 与站点 arthub-cos.js resolve() 相同：路径精确匹配，或以 / 结尾时按前缀匹配替换目标。
+function remoteFor(overrides, urlPath) {
+  for (const [from, to] of overrides) {
+    if (urlPath === from || (from.endsWith('/') && urlPath.startsWith(from))) {
+      return to + urlPath.slice(from.length);
+    }
+  }
+  return ROOT + urlPath;
+}
+
 function localPath(rootOut, urlPath) {
   const rel = String(urlPath).replace(/^\/+/, '');
   const dest = path.join(rootOut, rel);
@@ -82,12 +141,12 @@ async function fetchRetry(url, { headers, timeout = 120000, tries = 3 } = {}) {
   throw err;
 }
 
-// 探测文件大小与是否带 Content-Encoding。
+// 探测文件大小与是否带 Content-Encoding（url 为已解析好的远程地址）。
 // 注意：r2.dev 会对部分文件（如 .moc3）返回 gzip 编码，此时 Range 分片的是压缩后的字节流，
 // 不能直接拼接还原原文件，这类文件必须整文件下载（交给 fetch 自动解压）。
-async function probeFile(urlPath) {
+async function probeFile(url) {
   try {
-    const res = await fetch(ROOT + urlPath, { method: 'HEAD', signal: AbortSignal.timeout(30000) });
+    const res = await fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(30000) });
     if (!res.ok) return { size: 0, encoded: false };
     return {
       size: Number(res.headers.get('content-length') || 0),
@@ -102,6 +161,10 @@ async function downloadCharacter(id, onProgress = () => {}, outRoot) {
   const OUT = outRoot || path.join(__dirname, 'assets');
   fs.mkdirSync(OUT, { recursive: true });
 
+  // 拉取站点路径重定向配置：新角色（如 nabulesi_3）资源在 R2 的 updates/... 目录，旧路径 404
+  const overrides = await loadAssetOverrides();
+  const remote = (urlPath) => remoteFor(overrides, urlPath);
+
   let done = 0, bytes = 0, skipped = 0, configDone = 0;
   const tasks = [];
   const report = (label) => onProgress({ phase: 'download', done, total: tasks.length, bytes, label });
@@ -113,10 +176,11 @@ async function downloadCharacter(id, onProgress = () => {}, outRoot) {
       configDone++;
       return JSON.parse(fs.readFileSync(dest, 'utf8'));
     }
-    const res = await fetchRetry(ROOT + urlPath, { timeout: 120000, tries: 6 });
+    const res = await fetchRetry(remote(urlPath), { timeout: 120000, tries: 6 });
     if (!res.ok) {
       if (optional && res.status === 404) return null;
-      throw new Error('读取配置失败 ' + urlPath + ' HTTP ' + res.status);
+      const hint = (res.status === 404 && !overrides.length) ? '（资源重定向配置未加载成功，多为网络抖动，请重试）' : '';
+      throw new Error('读取配置失败 ' + urlPath + ' HTTP ' + res.status + hint);
     }
     const buf = Buffer.from(await res.arrayBuffer());
     writeAtomic(dest, buf);
@@ -126,22 +190,24 @@ async function downloadCharacter(id, onProgress = () => {}, outRoot) {
   }
 
   onProgress({ phase: 'prepare', done: 0, total: 0, bytes: 0, label: '读取角色配置' });
-  const configPaths = [
-    `${A}/catalog/${id}.json`,
-    `${A}/animators/${id}.json`,
-    `${A}/model-audio/${id}.json`,
-    `${A}/models/${id}/${id}.model3.json`,
-  ];
-  // 四个配置互不依赖，并行获取（省掉 3 次串行延迟）
-  const [catalog, animators, audio, model3] = await Promise.all([
-    fetchJson(configPaths[0], false),
-    fetchJson(configPaths[1], true),
-    fetchJson(configPaths[2], true),
-    fetchJson(configPaths[3], false),
+  // 三个配置互不依赖，并行获取；模型入口依赖 catalog.modelUrl，随后再取
+  const [catalog, animators, audio] = await Promise.all([
+    fetchJson(`${A}/catalog/${id}.json`, false),
+    fetchJson(`${A}/animators/${id}.json`, true),
+    fetchJson(`${A}/model-audio/${id}.json`, true),
   ]);
   if (!catalog?.interaction?.hitAreas?.length) throw new Error('该角色无可用互动配置（可能不受桌宠支持）');
+  // 模型入口以 catalog.modelUrl 为准（新角色模型放在 assets/live2d/<id>/），回退旧约定 models/<id>/
+  const modelPath = (typeof catalog.modelUrl === 'string' && catalog.modelUrl.startsWith(A + '/'))
+    ? catalog.modelUrl
+    : `${A}/models/${id}/${id}.model3.json`;
+  const model3 = await fetchJson(modelPath, false);
+  const modelDir = modelPath.replace(/[^/]+$/, '');
 
-  const urls = collectUrls(model3, catalog, audio).filter(p => String(p).startsWith(A + '/'));
+  // 引用统一成资源路径：model3 内相对引用按模型目录补全，语音绝对 URL 取 pathname
+  const urls = [...new Set(
+    collectUrls(model3, catalog, audio).map(p => toAssetPath(p, modelDir)).filter(Boolean)
+  )];
 
   // 本地已完整存在的文件直接跳过
   const pending = [];
@@ -153,7 +219,7 @@ async function downloadCharacter(id, onProgress = () => {}, outRoot) {
 
   // 贴图（png）通常占一半以上体积且不会被 CDN 压缩：先并行探测大小，大文件切分片并行拉取
   const chunkable = pending.filter(f => /\.png$/i.test(f.urlPath));
-  const probes = await Promise.all(chunkable.map(f => probeFile(f.urlPath)));
+  const probes = await Promise.all(chunkable.map(f => probeFile(remote(f.urlPath))));
   const probeByUrl = new Map(chunkable.map((f, i) => [f.urlPath, probes[i]]));
 
   const jobs = [];
@@ -178,7 +244,7 @@ async function downloadCharacter(id, onProgress = () => {}, outRoot) {
   onProgress({ phase: 'download', done: 0, total: tasks.length, bytes, label: `准备下载 ${pending.length} 个资源（${jobs.length} 个任务）` });
 
   async function downloadWhole(file) {
-    const res = await fetchRetry(ROOT + file.urlPath, { timeout: 180000, tries: 6 });
+    const res = await fetchRetry(remote(file.urlPath), { timeout: 180000, tries: 6 });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const buf = Buffer.from(await res.arrayBuffer());
     writeAtomic(file.dest, buf);
@@ -190,7 +256,7 @@ async function downloadCharacter(id, onProgress = () => {}, outRoot) {
     if (f.chunked && f.fallbackDone) return; // 已退化为整文件下载
     const headers = {};
     if (job.range) headers.Range = `bytes=${job.range[0]}-${job.range[1]}`;
-    const res = await fetchRetry(ROOT + job.urlPath, { headers, timeout: 120000, tries: 1 });
+    const res = await fetchRetry(remote(job.urlPath), { headers, timeout: 120000, tries: 1 });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const buf = Buffer.from(await res.arrayBuffer());
     if (job.range) {
@@ -270,19 +336,28 @@ async function downloadCharacter(id, onProgress = () => {}, outRoot) {
 function isModelComplete(root, id) {
   try {
     // catalog 是可用性的前提（下载第一步写入），缺了不算完整
-    if (!fs.existsSync(path.join(root, 'catalog', `${id}.json`))) return false;
-    const model3Path = path.join(root, 'models', id, `${id}.model3.json`);
-    if (!fs.existsSync(model3Path)) return false;
+    const catalogPath = path.join(root, 'catalog', `${id}.json`);
+    if (!fs.existsSync(catalogPath)) return false;
+    const assetsRoot = path.dirname(root); // .../assets；本地文件按 URL 路径存放在其下
+    const localOf = p => path.join(assetsRoot, String(p).replace(/^\/+/, ''));
+    const catalog = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
+    // 模型入口以 catalog.modelUrl 为准（新角色放在 assets/live2d/<id>/ 或 updates/...），回退旧约定 models/<id>/
+    const modelPath = (typeof catalog?.modelUrl === 'string' && catalog.modelUrl.startsWith(A + '/'))
+      ? catalog.modelUrl
+      : `${A}/models/${id}/${id}.model3.json`;
+    const model3Path = localOf(modelPath);
+    if (!fs.existsSync(model3Path) || fs.statSync(model3Path).size === 0) return false;
     const model3 = JSON.parse(fs.readFileSync(model3Path, 'utf8'));
     const f = model3?.FileReferences || {};
     // 核心资源：Moc + 所有 Textures 必须存在且非空，缺任一即为残缺
     const required = [f.Moc, ...(Array.isArray(f.Textures) ? f.Textures : [])].filter(Boolean);
     if (!required.length) return false;
-    // ref 形如 /azurlane-interaction/assets/live2d/...，拼到 root 的父层(assets)即为真实路径
-    const assetsRoot = path.dirname(root);
+    const modelDir = modelPath.replace(/[^/]+$/, '');
     for (const ref of required) {
-      if (typeof ref !== 'string' || !ref.startsWith(A + '/')) return false;
-      const dest = path.join(assetsRoot, ref.replace(/^\/+/, ''));
+      // 兼容相对引用（新角色 model3 内是相对路径）与旧的绝对 /azurlane-interaction/... 引用
+      const p = toAssetPath(ref, modelDir);
+      if (!p) return false;
+      const dest = localOf(p);
       if (!fs.existsSync(dest) || fs.statSync(dest).size === 0) return false;
     }
     return true;

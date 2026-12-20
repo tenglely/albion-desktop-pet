@@ -41,9 +41,11 @@ node --check pet.mjs   # 改完渲染层后必做的语法检查（只校验语�
 
 - 角色资源目录结构固定：`azurlane-interaction/{catalog,models,assets/live2d,animators,model-audio,…}`；渲染层通过 `/assets/azurlane-interaction/...` 请求。
 - **下载目录随模式不同**：
-  - 开发（`!app.isPackaged`）：`<repo>/downloaded-assets/`
-  - 打包版：`%APPDATA%/albion-desktop-pet/assets/`
+  - 统一共享目录（开发/打包版共用）：`D:/document/live2d/albion-desktop-pet/downloaded-assets/`（可用环境变量 `PET_ASSETS_DIR` 覆盖）；目录不存在时才回退下面的默认位置
+  - 开发（`!app.isPackaged`）默认：`<repo>/downloaded-assets/`
+  - 打包版默认：`%APPDATA%/albion-desktop-pet/assets/`
   - 本地服务读取顺序：下载目录 → 内置 `assets/`（asar）回退。
+- **资源路径重定向（新角色 404 必查）**：ArtHub 会把新角色资源放在 R2 的 `azurlane-interaction/updates/...` 新目录，站点通过 `arthub-cos-config.js` 的 `assetOverrides` 做映射；`download-character.cjs` 已复用该映射，并以 `catalog.modelUrl` 为模型入口（不再写死 `models/<id>/`），`pet.mjs` 的 `rewriteModelPaths` 也兼容相对引用与绝对语音 URL。
 - 设置：`%APPDATA%/albion-desktop-pet/settings.json`（`model`、`size`、`hiRes` 等）。
 - 缩略图磁盘缓存：`%APPDATA%/albion-desktop-pet/thumb-cache/<id>.webp`；命中直接回，未命中回源 GitHub Pages 并原子写盘，404 记会话级 `thumbMiss` 不写盘。
 - 首次运行初始化目录/服务时，**不要**手改 `%APPDATA%` 下已安装数据来“修 bug”，应在源码修。

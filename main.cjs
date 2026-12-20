@@ -8,9 +8,13 @@ const { downloadCharacter, installedModels } = require('./download-character.cjs
 const ROOT = __dirname;
 // 可写数据目录（正式版 app.asar 只读，下载的角色与配置必须写到这里）
 const DATA = app.getPath('userData');
-// 开发实例（npm start）：下载的角色直接落到项目目录下的 downloaded-assets/，方便查看与备份；
-// 打包安装版：仍写到 userData/assets。
-const ASSETS_DIR = app.isPackaged ? path.join(DATA, 'assets') : path.join(ROOT, 'downloaded-assets');
+// 角色资源统一目录：开发实例与打包安装版共用同一份，避免安装版把上千个模型文件堆到 C 盘 userData。
+// 可用环境变量 PET_ASSETS_DIR 覆盖；默认落到本机项目目录 downloaded-assets（D 盘）。
+// 仅当该目录不存在（换机器/干净安装）才回退到原位置：安装版 userData/assets，开发版项目 downloaded-assets。
+// 注意：path.resolve 会规范成反斜杠，safe 校验用 startsWith(ASSETS_DIR + path.sep) 才能匹配到 path.join 生成的反斜杠路径。
+const SHARED_ASSETS = path.resolve(process.env.PET_ASSETS_DIR || 'D:/document/live2d/albion-desktop-pet/downloaded-assets');
+const FALLBACK_ASSETS = app.isPackaged ? path.join(DATA, 'assets') : path.join(ROOT, 'downloaded-assets');
+const ASSETS_DIR = fs.existsSync(SHARED_ASSETS) ? SHARED_ASSETS : FALLBACK_ASSETS;
 const CATALOG_DIRS = [
   path.join(ASSETS_DIR, 'azurlane-interaction', 'catalog'),
   path.join(ROOT, 'assets', 'azurlane-interaction', 'catalog'),
