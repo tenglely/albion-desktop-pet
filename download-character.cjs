@@ -39,7 +39,9 @@ function collectUrls(model3, catalog, audio) {
  * @param {(p:{phase:string,done:number,total:number,bytes:number,label:string})=>void} onProgress
  * @returns {Promise<{files:number,bytes:number,skipped:number}>}
  */
-const DOWNLOAD_CONCURRENCY = 8; // 并发连接数
+// 并发连接数：r2.dev 在部分网络下对同时建连较敏感（并发高时 connect timeout 明显增多，
+// 实测单连接稳定、8 并发易超时），降到 4 以换取连接稳定性；配合更强的重试保证总吞吐。
+const DOWNLOAD_CONCURRENCY = 4;
 const CHUNK_SIZE = 512 * 1024; // 大文件分片大小（字节）
 
 function writeAtomic(dest, buf) {
@@ -53,6 +55,12 @@ function writeAtomic(dest, buf) {
 // 网络瞬时失败（代理抖动、TLS 重置、连接超时）很常见：直连 R2 偶发一次 fetch failed，
 // 此前配置阶段只请求一次，失败即整体中止（界面只显示“下载失败：fetch failed”）。
 // 统一做重试并把底层原因带出来，避免偶发抖动导致整个角色下载不了。
+// 实测某些网络环境对 r2.dev 的“连接建立”阶段超时率很高（UND_ERR_CONNECT_TIMEOUT，
+// undici 默认 10s connect timeout），但一旦连上传输稳定；因此连接类错误要退避久一点、多试几次。
+function isConnectError(e) {
+  const code = e?.cause?.code || e?.cause?.message || e?.name || '';
+  return /UND_ERR_CONNECT|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|UND_ERR_SOCKET|fetch failed/i.test(String(code));
+}
 async function fetchRetry(url, { headers, timeout = 120000, tries = 3 } = {}) {
   let lastErr;
   for (let attempt = 1; attempt <= tries; attempt++) {
@@ -60,7 +68,12 @@ async function fetchRetry(url, { headers, timeout = 120000, tries = 3 } = {}) {
       return await fetch(url, { headers, signal: AbortSignal.timeout(timeout) });
     } catch (e) {
       lastErr = e;
-      if (attempt < tries) await new Promise(r => setTimeout(r, 500 * attempt));
+      if (attempt < tries) {
+        // 连接类错误用指数退避 + 抖动，给代理连接/连接池恢复时间；普通错误保持短间隔
+        const base = isConnectError(e) ? 900 : 500;
+        const wait = Math.min(base * (2 ** (attempt - 1)), 8000) * (0.85 + Math.random() * 0.3);
+        await new Promise(r => setTimeout(r, wait));
+      }
     }
   }
   const cause = lastErr?.cause?.code || lastErr?.cause?.message || lastErr?.message || 'fetch failed';
@@ -74,7 +87,7 @@ async function fetchRetry(url, { headers, timeout = 120000, tries = 3 } = {}) {
 // 不能直接拼接还原原文件，这类文件必须整文件下载（交给 fetch 自动解压）。
 async function probeFile(urlPath) {
   try {
-    const res = await fetch(ROOT + urlPath, { method: 'HEAD', signal: AbortSignal.timeout(20000) });
+    const res = await fetch(ROOT + urlPath, { method: 'HEAD', signal: AbortSignal.timeout(30000) });
     if (!res.ok) return { size: 0, encoded: false };
     return {
       size: Number(res.headers.get('content-length') || 0),
@@ -100,7 +113,7 @@ async function downloadCharacter(id, onProgress = () => {}, outRoot) {
       configDone++;
       return JSON.parse(fs.readFileSync(dest, 'utf8'));
     }
-    const res = await fetchRetry(ROOT + urlPath, { timeout: 120000, tries: 4 });
+    const res = await fetchRetry(ROOT + urlPath, { timeout: 120000, tries: 6 });
     if (!res.ok) {
       if (optional && res.status === 404) return null;
       throw new Error('读取配置失败 ' + urlPath + ' HTTP ' + res.status);
@@ -165,7 +178,7 @@ async function downloadCharacter(id, onProgress = () => {}, outRoot) {
   onProgress({ phase: 'download', done: 0, total: tasks.length, bytes, label: `准备下载 ${pending.length} 个资源（${jobs.length} 个任务）` });
 
   async function downloadWhole(file) {
-    const res = await fetchRetry(ROOT + file.urlPath, { timeout: 180000, tries: 3 });
+    const res = await fetchRetry(ROOT + file.urlPath, { timeout: 180000, tries: 6 });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const buf = Buffer.from(await res.arrayBuffer());
     writeAtomic(file.dest, buf);
@@ -200,12 +213,15 @@ async function downloadCharacter(id, onProgress = () => {}, outRoot) {
 
   async function runJobWithRetry(job) {
     let lastErr;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    const MAX = 6;
+    for (let attempt = 0; attempt < MAX; attempt++) {
       try { await runJob(job); return; } catch (e) {
         if (e.chunkFallback) throw e;
         lastErr = e;
-        if (attempt === 2) throw new Error((job.label || job.urlPath) + ' 下载失败: ' + e.message);
-        await new Promise(r => setTimeout(r, 800));
+        if (attempt === MAX - 1) throw new Error((job.label || job.urlPath) + ' 下载失败: ' + e.message);
+        // 递增退避：连接抖动往往是短暂的，多给几次机会并逐步拉长间隔
+        const wait = Math.min(1000 * (attempt + 1), 5000) * (0.85 + Math.random() * 0.3);
+        await new Promise(r => setTimeout(r, wait));
       }
     }
     throw lastErr;
