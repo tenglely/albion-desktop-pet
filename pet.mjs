@@ -953,15 +953,23 @@ const DETACHED_PART_IDS = {
 // 影响 artBounds 的所有用途（fit / 提示点 / dock 贴紧），零误伤其他模型。
 const ART_EXCLUDE_IDS = {
   xinzexi_3: ['ArtMesh205', 'ArtMesh206'],
+  // 信浓·轰鸣的银轮：一批散落特效/装饰图层坐标远超主体（x 达 ±1.5万、y 达 1.2万，
+  // 主体约 ±7000），把 artBounds 撑到 naturalW 的 3.8 倍，触发误缩放成小图。
+  xinnong_3: ['ArtMesh255', 'ArtMesh256', 'ArtMesh78', 'ArtMesh79', 'ArtMesh80', 'ArtMesh283',
+    'case*'], // case* 是散布四周的点状彩带特效（宽仅数 px），同样会撑大包围盒
 };
 let artExcludeIdx = new Set();
 function updateArtExclude() {
   artExcludeIdx = new Set();
   const ids = ART_EXCLUDE_IDS[MODEL_ID];
   if (!ids || !internal?.coreModel?.getModel?.()?.drawables?.ids) return;
-  const want = new Set(ids);
+  const exact = new Set(ids.filter(s => !s.endsWith('*')));
+  const prefixes = ids.filter(s => s.endsWith('*')).map(s => s.slice(0, -1));
   const d = internal.coreModel.getModel().drawables;
-  for (let i = 0; i < d.count; i++) if (want.has(d.ids[i])) artExcludeIdx.add(i);
+  for (let i = 0; i < d.count; i++) {
+    const name = d.ids[i] || '';
+    if (exact.has(name) || prefixes.some(p => name.startsWith(p))) artExcludeIdx.add(i);
+  }
 }
 function detectDetachedParts() {
   const res = new Set();
