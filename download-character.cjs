@@ -10,27 +10,52 @@ const A = '/azurlane-interaction';
 // 站点通过 arthub-cos-config.js 的 assetOverrides 做路径重定向；下载器复用同一份映射。
 // 同时兼容配置里的绝对资源地址：新角色语音是 https 绝对 URL（指向 updates/...）。
 const OVERRIDE_CONFIG_URLS = [
+  'https://arthub.skin/arthub-cos-config.js', // 映射最全（含最新角色的 voices1 版本）
   'https://talors1225.github.io/arthub-viewer-web/arthub-cos-config.js',
-  'https://arthub.skin/arthub-cos-config.js',
 ];
+// 站点配置尾部会追加本地预览脚本（if (...) { ... }），用 lastIndexOf('}') 会把后面的 JS 一起吞进 JSON 导致解析失败。
+// 从赋值处的大括号开始做括号平衡扫描，只截取 ARTHUB_COS_CONFIG 对象本身。
+function parseCosConfig(text) {
+  const marker = 'window.ARTHUB_COS_CONFIG';
+  const i = text.indexOf(marker);
+  const start = text.indexOf('{', i >= 0 ? i : 0);
+  if (start < 0) return null;
+  let depth = 0, inStr = false, quote = '', esc = false;
+  for (let j = start; j < text.length; j++) {
+    const ch = text[j];
+    if (inStr) {
+      if (esc) { esc = false; continue; }
+      if (ch === '\\') { esc = true; continue; }
+      if (ch === quote) inStr = false;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { inStr = true; quote = ch; continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return JSON.parse(text.slice(start, j + 1));
+    }
+  }
+  return null;
+}
 let overridePromise = null;
 function loadAssetOverrides() {
   if (overridePromise) return overridePromise;
   overridePromise = (async () => {
-    // GitHub Pages / arthub.skin 也会偶发抖动：多轮重试，避免一两次失败就退化成空映射。
+    // 两个源并行拉取并合并：任一源抖动不会丢掉另一源的映射，主源 arthub.skin 优先。
     for (let round = 1; round <= 3; round++) {
-      for (const url of OVERRIDE_CONFIG_URLS) {
+      const results = await Promise.all(OVERRIDE_CONFIG_URLS.map(async url => {
         try {
           const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
-          if (!res.ok) continue;
-          const text = await res.text();
-          const a = text.indexOf('{'), b = text.lastIndexOf('}');
-          if (a < 0 || b <= a) continue;
-          const cfg = JSON.parse(text.slice(a, b + 1));
-          const entries = Object.entries(cfg?.assetOverrides || {});
-          if (entries.length) return entries;
-        } catch {}
+          if (!res.ok) return [];
+          return Object.entries(parseCosConfig(await res.text())?.assetOverrides || {});
+        } catch { return []; }
+      }));
+      const merged = new Map();
+      for (const entries of results) {
+        for (const [k, v] of entries) if (!merged.has(k)) merged.set(k, v);
       }
+      if (merged.size) return [...merged.entries()];
       if (round < 3) await new Promise(r => setTimeout(r, 1000 * round));
     }
     // 全部失败时不缓存空结果，下一次下载重新尝试；否则该进程内所有依赖重定向的新角色都会按旧路径 404。
@@ -66,9 +91,10 @@ function remoteFor(overrides, urlPath) {
 }
 
 function localPath(rootOut, urlPath) {
+  const root = path.resolve(rootOut);
   const rel = String(urlPath).replace(/^\/+/, '');
-  const dest = path.join(rootOut, rel);
-  if (!dest.startsWith(rootOut + path.sep)) throw new Error('非法资源路径: ' + urlPath);
+  const dest = path.resolve(root, rel);
+  if (!dest.startsWith(root + path.sep)) throw new Error('非法资源路径: ' + urlPath);
   return dest;
 }
 
