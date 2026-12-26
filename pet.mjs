@@ -188,9 +188,17 @@ async function playRandomVoice() {
 // ArtHub 的 model-audio 中部分皮肤（如 aerbien_5、kongxiang_2）的 touch/get 等常用语音 text 为空，
 // 语音播放时台词栏只能显示英文 clip 名。用游戏台词库按 skinId + cue 补齐缺失的中文台词。
 let wordsBySkin = null;
+let skinIdById = new Map();
 getJson('/assets/words.json').then(j => {
   wordsBySkin = j?.words || null;
-  if (catalog) fillCaptions(catalog);
+  if (catalog) fillCaptions(catalog, MODEL_ID);
+}).catch(() => {});
+// 部分 catalog 的 skinId 为 0（如 aerbien_5），真实 skinId 在角色索引 characters.json 里。
+getJson('/characters.json').then(j => {
+  skinIdById = new Map((j?.characters || [])
+    .filter(c => c?.id && c?.skinId)
+    .map(c => [c.id, String(c.skinId)]));
+  if (catalog) fillCaptions(catalog, MODEL_ID);
 }).catch(() => {});
 const CAPTION_CUE = {
   touch_1: 'touch', touch: 'touch', touch_2: 'touch2',
@@ -205,8 +213,9 @@ function captionFor(words, cue) {
   }
   return words[CAPTION_CUE[cue] || cue] || '';
 }
-function fillCaptions(cat) {
-  const words = wordsBySkin?.[String(cat?.skinId)];
+function fillCaptions(cat, id = MODEL_ID) {
+  const skinId = skinIdById.get(id) || (cat?.skinId ? String(cat.skinId) : '');
+  const words = wordsBySkin?.[skinId];
   if (!words) return;
   for (const clip of [...(cat?.voice?.activeClips || []), ...(cat?.voice?.clips || [])]) {
     if (!clip.text) clip.text = captionFor(words, clip.cue || clip.name);
@@ -1605,7 +1614,7 @@ async function loadModel(id) {
     const model3 = await getJson(model3Local);
     if (token !== loadToken) return;
     catalog = cat;
-    fillCaptions(catalog);
+    fillCaptions(catalog, id);
     report({ level: 'step', msg: 'config loaded', model: id, voiceClips: cat.voice?.activeClips?.length || 0 });
     rewriteModelPaths(model3, model3Local);
     modelTextures = (model3.FileReferences?.Textures || []).slice();
