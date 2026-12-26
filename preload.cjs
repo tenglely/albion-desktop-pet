@@ -14,4 +14,5 @@ contextBridge.exposeInMainWorld('petAPI', {
   closeManager: () => ipcRenderer.send('pet-close-manager'),
   onDownloadProgress: cb => ipcRenderer.on('pet-download-progress', (_e, p) => cb(p)),
   onManagerMode: cb => ipcRenderer.on('pet-manager-mode', (_e, mode) => cb(mode)),
+  onCharactersUpdated: cb => ipcRenderer.on('pet-characters-updated', cb),
 });

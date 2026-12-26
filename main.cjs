@@ -37,6 +37,57 @@ app.commandLine.appendSwitch('remote-debugging-port', '18762');
 const PORT = 18761;
 const SIZE_LIMIT = { min: 200, max: 1100 };
 const DOCK_H = 92; // 底部独立控制区高度（台词/互动提示栏），窗口总高 = 模型尺寸 + DOCK_H
+
+// ---- 角色索引后台同步 ----
+// 随包 characters.json 是旧快照，容易漏掉新皮肤（如 aersasi_4 受缚的幻梦）。
+// 每次启动后台拉取上游全量索引，按 id 合并后写入 userData 缓存；本地服务 /characters.json 优先返回缓存。
+// 打包版 asar 只读，因此缓存必须落在 DATA；网络失败时沿用内置索引，不影响离线启动。
+const CHARACTERS_CACHE = path.join(DATA, 'characters.json');
+const CHARACTERS_SOURCES = [
+  'https://arthub.skin/azurlane-interaction/characters.json',
+  'https://talors1225.github.io/arthub-viewer-web/azurlane-interaction/characters.json',
+];
+function loadCharactersIndex() {
+  for (const file of [CHARACTERS_CACHE, path.join(ROOT, 'characters.json')]) {
+    try {
+      const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (Array.isArray(j?.characters) && j.characters.length) return j;
+    } catch {}
+  }
+  return { version: 2, source: 'azurlane-interaction', characters: [] };
+}
+async function fetchRemoteCharacters() {
+  for (const url of CHARACTERS_SOURCES) {
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      if (!r.ok) continue;
+      const j = await r.json();
+      if (Array.isArray(j?.characters) && j.characters.length > 100) return j;
+    } catch (e) { console.log('[characters] 索引源不可用:', url, e.message); }
+  }
+  return null;
+}
+async function refreshCharacters() {
+  const remote = await fetchRemoteCharacters();
+  if (!remote) { console.log('[characters] 后台更新失败，沿用本地索引'); return false; }
+  const base = loadCharactersIndex();
+  const byId = new Map();
+  for (const c of base.characters) if (c?.id) byId.set(c.id, c);
+  for (const c of remote.characters) {
+    if (c?.id && /^[a-z0-9_]+$/i.test(c.id)) byId.set(c.id, c);
+  }
+  const merged = { ...base, ...remote, characters: [...byId.values()], syncedAt: new Date().toISOString() };
+  try {
+    const tmp = CHARACTERS_CACHE + '.part';
+    fs.writeFileSync(tmp, JSON.stringify(merged));
+    fs.renameSync(tmp, CHARACTERS_CACHE);
+    console.log(`[characters] 索引已更新：上游 ${remote.characters.length} 条，合并后 ${merged.characters.length} 条`);
+    if (managerWin && !managerWin.isDestroyed()) {
+      try { managerWin.webContents.send('pet-characters-updated'); } catch {}
+    }
+    return true;
+  } catch (e) { console.error('[characters] 缓存写入失败:', e.message); return false; }
+}
 // ---- 角色缩略图磁盘缓存 ----
 // 角色管理页每次打开会请求上百张缩略图，之前每次都直接回源（GitHub Pages）实时加载。
 // 改为：优先读 userData/thumb-cache 下缓存；未命中（例如新拉取的角色）才实时拉取并落盘。
@@ -174,6 +225,12 @@ function startServer(cb) {
     }
     if (req.url.startsWith('/thumb/')) return serveThumb(req, res);
     let urlPath = decodeURIComponent(req.url.split('?')[0]);
+    // 角色索引优先返回后台同步的缓存，避免静态目录命中旧快照
+    if (urlPath === '/characters.json') {
+      const body = Buffer.from(JSON.stringify(loadCharactersIndex()));
+      res.writeHead(200, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-cache' });
+      return res.end(body);
+    }
     if (urlPath === '/') urlPath = '/index.html';
     const rel = urlPath.replace(/^\/+/, '');
     // 优先下载目录（开发版为项目 downloaded-assets/，安装版为 userData/assets），回退内置 asar（初始角色）；拒绝越界路径
@@ -418,7 +475,7 @@ ipcMain.handle('pet-switch-model', async (event, id) => {
   saveSettings({ model: id });
   sendCmd({ type: 'switch-model', id });
   try {
-    const chars = JSON.parse(fs.readFileSync(path.join(ROOT, 'characters.json'), 'utf8')).characters;
+    const chars = loadCharactersIndex().characters;
     const c = chars.find(x => x.id === id);
     if (tray && c) tray.setToolTip(`桌宠 · ${c.name}`);
   } catch {}
@@ -439,6 +496,7 @@ app.whenReady().then(() => {
     createWindow();
     createTray();
   });
+  void refreshCharacters(); // 后台同步最新角色索引，不阻塞窗口启动
 });
 app.on('window-all-closed', () => { /* 桌宠常驻，关闭窗口不退出 */ });
 app.on('before-quit', () => { if (server) server.close(); });

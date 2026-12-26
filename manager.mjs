@@ -132,6 +132,13 @@ api.onDownloadProgress?.(p => {
   setStatus(`${p.id}: ${p.label || p.phase} (${p.done}/${p.total}${p.bytes ? ` · ${(p.bytes / 1048576).toFixed(1)} MB` : ''})`);
 });
 api.onManagerMode?.(m => setMode(m));
+// 启动时后台同步完毕、管理窗口已打开时自动刷新列表（新皮肤无需重开窗口）
+api.onCharactersUpdated?.(() => {
+  loadCharacters().then(() => {
+    render();
+    setStatus('角色索引已更新');
+  }).catch(() => {});
+});
 
 (async () => {
   try {
