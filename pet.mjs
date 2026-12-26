@@ -206,12 +206,14 @@ const CAPTION_CUE = {
 };
 function captionFor(words, cue) {
   if (!words || !cue) return '';
-  const m = /^main_(\d+)$/.exec(cue);
-  if (m && !words[cue]) {
+  // 誓约/特殊版语音（如 detail_ex1100）在词库里只存基础 cue
+  const plain = String(cue).replace(/_ex\d+$/, '');
+  const m = /^main_(\d+)$/.exec(plain);
+  if (m && !words[plain]) {
     const parts = String(words.main || '').split('|').map(s => s.trim()).filter(Boolean);
     return parts[Number(m[1]) - 1] || parts[0] || '';
   }
-  return words[CAPTION_CUE[cue] || cue] || '';
+  return words[CAPTION_CUE[plain] || plain] || words[CAPTION_CUE[cue] || cue] || '';
 }
 function fillCaptions(cat, id = MODEL_ID) {
   const skinId = skinIdById.get(id) || (cat?.skinId ? String(cat.skinId) : '');
